@@ -750,6 +750,8 @@
     <string name="home_permissions_incomplete">待完善 %1$d/%2$d</string>
     <string name="tasks_tab_tasks">任务</string>
     <string name="tasks_tab_tools">小工具</string>
+    <string name="tasks_tab_gacha">抽卡</string>
+    <string name="tasks_tab_inventory">仓库</string>
     <string name="tasks_tool_inventory">仓库识别</string>
     <string name="tasks_tool_gacha">抽卡记录</string>
     <string name="tasks_preview_expand">展开画面</string>

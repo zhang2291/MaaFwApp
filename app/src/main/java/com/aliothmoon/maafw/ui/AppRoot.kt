@@ -448,7 +448,7 @@ fun AppRoot(
                             alpha = if (MaaTheme.isDark) 0.96f else 0.98f,
                         ),
                         border = maaCardBorder(),
-                        shadowElevation = if (MaaTheme.isDark) 6.dp else 10.dp,
+                        shadowElevation = if (MaaTheme.isDark) 4.dp else 3.dp,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(

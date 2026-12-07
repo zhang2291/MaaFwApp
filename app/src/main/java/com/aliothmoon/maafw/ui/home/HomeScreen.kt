@@ -85,7 +85,6 @@ import com.aliothmoon.maafw.ui.components.MaaIconBadge
 import com.aliothmoon.maafw.ui.components.MaaLabeledControlRow
 import com.aliothmoon.maafw.ui.components.MaaOutlinedButton
 import com.aliothmoon.maafw.ui.components.MaaPulsingDot
-import com.aliothmoon.maafw.ui.components.MaaSemanticOutlinedButton
 import com.aliothmoon.maafw.ui.components.MaaSingleChoiceFlow
 import com.aliothmoon.maafw.ui.components.maaCardBorder
 import com.aliothmoon.maafw.ui.components.maaClickable
@@ -145,7 +144,6 @@ fun HomeScreen(
             HeroServiceCard(
                 state = state,
                 onIntent = onIntent,
-                onNavigateToTasks = onNavigateToTasks,
             )
             ActiveQueueCard(
                 state = state,
@@ -235,7 +233,7 @@ private fun HomeHeader(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val dotColor = when (status.tone) {
-                    StatusTone.Primary -> MaterialTheme.colorScheme.primary
+                    StatusTone.Primary -> MaaTheme.palette.success.content
                     StatusTone.Warning -> MaaTheme.palette.warning.content
                     StatusTone.Error -> MaterialTheme.colorScheme.error
                     StatusTone.Neutral -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -255,85 +253,115 @@ private fun HomeHeader(
 private fun HeroServiceCard(
     state: SessionUiState,
     onIntent: (SessionIntent) -> Unit,
-    onNavigateToTasks: () -> Unit,
 ) {
     val connected = state.privilegedServiceConnected
 
-    MaaCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+    if (connected) {
+        MaaCard(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = if (connected) "自动化引擎服务" else "特权服务未连接",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = when {
-                        connected -> "通道稳定，可随时前往任务页执行"
-                        else -> "需要 Shizuku 授权以创建虚拟显示屏"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            val badgeTone = if (connected) MaaTheme.palette.success else MaaTheme.palette.warning
-            MaaIconBadge(
-                icon = if (connected) Icons.Outlined.Check else Icons.Outlined.Bolt,
-                containerColor = badgeTone.container,
-                contentColor = badgeTone.content,
-                containerSize = 40.dp,
-            )
-        }
-
-        Spacer(Modifier.height(MaaDesignTokens.Spacing.xs))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(MaaDesignTokens.Spacing.sm),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (connected) {
-                MaaSemanticOutlinedButton(
-                    onClick = { onIntent(SessionIntent.TogglePrivilegedService) },
-                    semantic = MaterialTheme.colorScheme.error,
+                Row(
                     modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    MaaIconBadge(
+                        icon = Icons.Outlined.Check,
+                        containerColor = MaaTheme.palette.success.container,
+                        contentColor = MaaTheme.palette.success.content,
+                        containerSize = 28.dp,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = "自动化引擎已连接",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "通道稳定 · 随时可执行任务",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = { onIntent(SessionIntent.TogglePrivilegedService) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.LinkOff,
                         contentDescription = null,
-                        modifier = Modifier.size(MaaDesignTokens.IconSize.sm),
+                        modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.home_service_disconnect), maxLines = 1)
-                }
-                MaaButton(
-                    onClick = onNavigateToTasks,
-                    modifier = Modifier.weight(1.2f),
-                ) {
-                    Text("去执行 →", fontWeight = FontWeight.SemiBold, maxLines = 1)
-                }
-            } else {
-                MaaButton(
-                    onClick = { onIntent(SessionIntent.TogglePrivilegedService) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Link,
-                        contentDescription = null,
-                        modifier = Modifier.size(MaaDesignTokens.IconSize.sm),
+                    Text(
+                        text = stringResource(R.string.home_service_disconnect),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
                     )
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.home_service_connect), fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+    } else {
+        MaaCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "特权服务未连接",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "需要 Shizuku 授权以创建虚拟显示屏",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                val badgeTone = MaaTheme.palette.warning
+                MaaIconBadge(
+                    icon = Icons.Outlined.Bolt,
+                    containerColor = badgeTone.container,
+                    contentColor = badgeTone.content,
+                    containerSize = 40.dp,
+                )
+            }
+
+            Spacer(Modifier.height(MaaDesignTokens.Spacing.xs))
+
+            MaaButton(
+                onClick = { onIntent(SessionIntent.TogglePrivilegedService) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Link,
+                    contentDescription = null,
+                    modifier = Modifier.size(MaaDesignTokens.IconSize.sm),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(stringResource(R.string.home_service_connect), fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -404,8 +432,7 @@ private fun ActiveQueueCard(
                 enabledTasks.forEachIndexed { index, task ->
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        border = maaCardBorder(),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -761,7 +788,6 @@ private fun ToolsOverviewCard(refreshKey: Any, onOpenTool: (String) -> Unit) {
                     .clickable { onOpenTool("gacha") },
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = maaCardBorder(),
             ) {
                 Column(
                     modifier = Modifier.padding(10.dp),
@@ -806,7 +832,6 @@ private fun ToolsOverviewCard(refreshKey: Any, onOpenTool: (String) -> Unit) {
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surface,
-                                border = maaCardBorder(),
                             ) {
                                 Column(
                                     modifier = Modifier.padding(8.dp),
@@ -874,7 +899,6 @@ private fun ToolsOverviewCard(refreshKey: Any, onOpenTool: (String) -> Unit) {
                     .clickable { onOpenTool("inventory") },
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = maaCardBorder(),
             ) {
                 Column(
                     modifier = Modifier.padding(10.dp),

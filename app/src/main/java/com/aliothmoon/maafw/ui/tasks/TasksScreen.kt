@@ -141,20 +141,22 @@ private fun TasksContent(
     modifier: Modifier = Modifier,
 ) {
     var showQuickOptions by rememberSaveable { mutableStateOf(false) }
-    var currentTab by rememberSaveable { mutableStateOf("tasks") } // "tasks" or "tools"
-    var selectedTool by rememberSaveable { mutableStateOf("inventory") } // "inventory" or "gacha"
+    var currentTab by rememberSaveable { mutableStateOf("tasks") } // "tasks", "gacha", or "inventory"
     var handledToolToken by rememberSaveable { mutableStateOf(0) }
+    var previewManuallyExpanded by rememberSaveable { mutableStateOf(true) }
+    var showRunLog by rememberSaveable { mutableStateOf(false) }
+    var reorderMode by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(toolNavRequest) {
         val req = toolNavRequest
         if (req != null && req.first > handledToolToken) {
             handledToolToken = req.first
-            currentTab = "tools"
-            selectedTool = req.second
+            currentTab = when (req.second) {
+                "gacha", "inventory" -> req.second
+                else -> "inventory"
+            }
+            reorderMode = false
         }
     }
-    var previewManuallyExpanded by rememberSaveable { mutableStateOf(false) }
-    var showRunLog by rememberSaveable { mutableStateOf(false) }
-    var reorderMode by rememberSaveable { mutableStateOf(false) }
 
     val activeTasks = state.activeConfiguration?.tasks.orEmpty()
     val enabledTaskCount = activeTasks.count { it.enabled }
@@ -190,7 +192,7 @@ private fun TasksContent(
         onDispose { arm(enabled = false, sourceRect = null) }
     }
 
-    if (currentTab == "tools") {
+    if (currentTab != "tasks") {
         BackHandler { currentTab = "tasks" }
     }
 
@@ -222,7 +224,8 @@ private fun TasksContent(
                         MaaInsetSegmentedControl(
                             options = listOf(
                                 "tasks" to stringResource(R.string.tasks_tab_tasks),
-                                "tools" to stringResource(R.string.tasks_tab_tools),
+                                "gacha" to stringResource(R.string.tasks_tab_gacha),
+                                "inventory" to stringResource(R.string.tasks_tab_inventory),
                             ),
                             selected = currentTab,
                             onSelect = { tab ->
@@ -259,71 +262,68 @@ private fun TasksContent(
                         }
                     }
 
-                    // 实时预览区：运行或手动展开时显示 LivePreview，空闲时显示紧凑状态胶囊
-                    if (showFullPreview) {
-                        LivePreview(
-                            resolution = state.previewResolution,
-                            surfaceReady = previewSurfaceReady,
-                            running = isPreviewRunning,
-                            watchdogState = state.watchdogState,
-                            content = previewContent.takeUnless { pipActive },
-                            onEnterFullscreen = onEnterFullscreen,
-                            onCollapse = if (!isPreviewRunning) {
-                                { previewManuallyExpanded = false }
-                            } else {
-                                null
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(176.dp),
-                            onBoundsChanged = { if (!pipActive) previewBounds = it },
-                        )
-                    } else {
-                        IdlePreviewCapsule(
-                            serviceStatus = state.serviceStatus,
-                            enabledTaskCount = enabledTaskCount,
-                            totalTaskCount = activeTasks.size,
-                            onExpand = { previewManuallyExpanded = true },
-                        )
+                    // 实时预览区：任务页默认常开，切到抽卡/仓库且空闲时让出竖屏空间
+                    if (currentTab == "tasks" || isPreviewRunning) {
+                        if (showFullPreview) {
+                            LivePreview(
+                                resolution = state.previewResolution,
+                                surfaceReady = previewSurfaceReady,
+                                running = isPreviewRunning,
+                                watchdogState = state.watchdogState,
+                                content = previewContent.takeUnless { pipActive },
+                                onEnterFullscreen = onEnterFullscreen,
+                                onCollapse = if (!isPreviewRunning) {
+                                    { previewManuallyExpanded = false }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(176.dp),
+                                onBoundsChanged = { if (!pipActive) previewBounds = it },
+                            )
+                        } else {
+                            IdlePreviewCapsule(
+                                serviceStatus = state.serviceStatus,
+                                enabledTaskCount = enabledTaskCount,
+                                totalTaskCount = activeTasks.size,
+                                onExpand = { previewManuallyExpanded = true },
+                            )
+                        }
                     }
 
-                    if (currentTab == "tools") {
-                        MaaInsetSegmentedControl(
-                            options = listOf(
-                                "inventory" to stringResource(R.string.tasks_tool_inventory),
-                                "gacha" to stringResource(R.string.tasks_tool_gacha),
-                            ),
-                            selected = selectedTool,
-                            onSelect = { selectedTool = it },
-                        )
-
-                        Box(
+                    when (currentTab) {
+                        "inventory" -> Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
                         ) {
-                            if (selectedTool == "inventory") {
-                                InventoryScreen(
-                                    running = state.configurationLocked || state.gachaCollecting || state.inventoryCollecting || state.runner.phase.isBusy,
-                                    collecting = state.inventoryCollecting,
-                                    onStart = { onIntent(SessionIntent.StartInventoryCollection) },
-                                    onStop = { onIntent(SessionIntent.StopInventoryCollection) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else {
-                                GachaScreen(
-                                    running = state.configurationLocked || state.gachaCollecting || state.inventoryCollecting || state.runner.phase.isBusy,
-                                    collecting = state.gachaCollecting,
-                                    onStart = { categoryId, stopOnKnown ->
-                                        onIntent(SessionIntent.StartGachaCollection(categoryId, stopOnKnown))
-                                    },
-                                    onStop = { onIntent(SessionIntent.StopGachaCollection) },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            }
+                            InventoryScreen(
+                                running = state.configurationLocked || state.gachaCollecting || state.inventoryCollecting || state.runner.phase.isBusy,
+                                collecting = state.inventoryCollecting,
+                                onStart = { onIntent(SessionIntent.StartInventoryCollection) },
+                                onStop = { onIntent(SessionIntent.StopInventoryCollection) },
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         }
-                    } else {
-                        TaskWorkspace(
+
+                        "gacha" -> Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        ) {
+                            GachaScreen(
+                                running = state.configurationLocked || state.gachaCollecting || state.inventoryCollecting || state.runner.phase.isBusy,
+                                collecting = state.gachaCollecting,
+                                onStart = { categoryId, stopOnKnown ->
+                                    onIntent(SessionIntent.StartGachaCollection(categoryId, stopOnKnown))
+                                },
+                                onStop = { onIntent(SessionIntent.StopGachaCollection) },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        else -> TaskWorkspace(
                             state = state,
                             runLog = runLog,
                             logOpen = showRunLog,

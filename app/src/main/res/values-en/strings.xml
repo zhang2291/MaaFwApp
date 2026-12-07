@@ -740,6 +740,8 @@
     <string name="home_permissions_incomplete">Pending %1$d/%2$d</string>
     <string name="tasks_tab_tasks">Tasks</string>
     <string name="tasks_tab_tools">Tools</string>
+    <string name="tasks_tab_gacha">Gacha</string>
+    <string name="tasks_tab_inventory">Items</string>
     <string name="tasks_tool_inventory">Inventory</string>
     <string name="tasks_tool_gacha">Gacha</string>
     <string name="tasks_preview_expand">Preview</string>
