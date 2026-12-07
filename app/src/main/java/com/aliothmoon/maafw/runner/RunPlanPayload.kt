@@ -13,6 +13,8 @@ import kotlinx.serialization.json.JsonObject
 data class RunPlanPayload(
     /** PI resource 的绝对路径，按声明顺序逐个 MaaResourcePostBundle */
     val resourcePaths: List<String>,
+    /** 资源内容修订标识（由安装标记、热更新版本与目录时间戳拼出）；路径不变但内容热更时据此触发特权进程重载 */
+    val resourceRevision: String = "",
     /**
      * 必须与显示器的帧缓冲、触摸坐标空间一致，否则 screencap 立即失败
      * 主屏模式下这两个值被忽略：尺寸由特权进程侧的采集器供数，见 [com.aliothmoon.maafw.constant.DisplayMode]

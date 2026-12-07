@@ -9,6 +9,7 @@ import com.aliothmoon.maafw.domain.RunMode
 import com.aliothmoon.maafw.privileged.FakePrivilegedService
 import com.aliothmoon.maafw.privileged.FakePrivilegedServicePort
 import com.aliothmoon.maafw.project.PiInstaller
+import com.aliothmoon.maafw.remote.MaaRunner
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -22,6 +23,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -67,9 +70,10 @@ class MaaFrameworkRunnerPortTest {
         scope: TestScope,
         service: FakePrivilegedService = FakePrivilegedService(),
         servicePort: FakePrivilegedServicePort = FakePrivilegedServicePort(service),
+        piDir: File = temp.newFolder("pi"),
     ): Pair<MaaFrameworkRunnerPort, FakePrivilegedServicePort> {
         val installer = mockk<PiInstaller>()
-        every { installer.installedDir() } returns temp.newFolder("pi")
+        every { installer.installedDir() } returns piDir
         val runner = MaaFrameworkRunnerPort(
             installer = installer,
             apkPath = "/apk",
@@ -195,5 +199,77 @@ class MaaFrameworkRunnerPortTest {
 
         assertEquals(RunnerCommandResult.Accepted, runner.start(plan()))
         assertTrue(runner.state.value.latestResult is ExecutionResult.Cancelled)
+    }
+
+    @Test
+    fun `resourceRevision stays stable when unchanged and changes when resource marker updates`() = runTest(dispatcher) {
+        val piDir = temp.newFolder("pi-rev")
+        File(piDir, ".resource-version").writeText("20261126-032522")
+        File(piDir, "interface.json").writeText("{}")
+
+        val payloads = mutableListOf<RunPlanPayload>()
+        lateinit var runner: MaaFrameworkRunnerPort
+        val service = object : FakePrivilegedService() {
+            override fun startRun(runPlanJson: String?): Boolean {
+                payloads += runPlanWireJson.decodeFromString<RunPlanPayload>(requireNotNull(runPlanJson))
+                runner.finishRun(RunOutcome.COMPLETED, null)
+                return true
+            }
+        }
+        runner = port(this, service = service, piDir = piDir).first
+
+        assertEquals(RunnerCommandResult.Accepted, runner.start(plan()))
+        assertEquals(RunnerCommandResult.Accepted, runner.start(plan()))
+        assertEquals(2, payloads.size)
+        assertTrue(payloads[0].resourceRevision.isNotEmpty())
+        assertEquals(payloads[0].resourcePaths, payloads[1].resourcePaths)
+        assertEquals(payloads[0].resourceRevision, payloads[1].resourceRevision)
+
+        File(piDir, ".resource-version").writeText("20261126-040000")
+        assertEquals(RunnerCommandResult.Accepted, runner.start(plan()))
+        assertEquals(3, payloads.size)
+        assertEquals(payloads[0].resourcePaths, payloads[2].resourcePaths)
+        assertNotEquals(payloads[0].resourceRevision, payloads[2].resourceRevision)
+    }
+
+    @Test
+    fun `shouldReloadResource triggers when revision changes even with identical paths`() {
+        val paths = listOf("/sdcard/pi/resource/base")
+        assertFalse(
+            MaaRunner.shouldReloadResource(
+                hasResource = true,
+                loadedPaths = paths,
+                loadedRevision = "rev-1",
+                targetPaths = paths,
+                targetRevision = "rev-1",
+            ),
+        )
+        assertTrue(
+            MaaRunner.shouldReloadResource(
+                hasResource = true,
+                loadedPaths = paths,
+                loadedRevision = "rev-1",
+                targetPaths = paths,
+                targetRevision = "rev-2",
+            ),
+        )
+        assertTrue(
+            MaaRunner.shouldReloadResource(
+                hasResource = true,
+                loadedPaths = paths,
+                loadedRevision = "rev-1",
+                targetPaths = listOf("/sdcard/pi/resource/other"),
+                targetRevision = "rev-1",
+            ),
+        )
+        assertTrue(
+            MaaRunner.shouldReloadResource(
+                hasResource = false,
+                loadedPaths = paths,
+                loadedRevision = "rev-1",
+                targetPaths = paths,
+                targetRevision = "rev-1",
+            ),
+        )
     }
 }

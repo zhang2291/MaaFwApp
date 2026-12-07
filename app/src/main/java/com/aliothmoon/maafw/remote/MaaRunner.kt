@@ -53,8 +53,9 @@ class MaaRunner(private val agentHost: AgentHost) {
     /** debug 构建运行时保存失败现场；release/非 debug 不写。 */
     private var debugSnapshotDir: String? = null
 
-    /** 已构建的 resource 对应的路径；变了就重建 */
+    /** 已构建的 resource 对应的路径与修订标识；任一变化就重建 */
     private var loadedResourcePaths: List<String> = emptyList()
+    private var loadedResourceRevision: String = ""
 
     /**
      * 已建 controller 绑定的 display_id；变了必须重建
@@ -325,7 +326,17 @@ class MaaRunner(private val agentHost: AgentHost) {
             } ?: return "虚拟显示器未启动"
         }
 
-        if (resource == null || loadedResourcePaths != payload.resourcePaths) {
+        if (shouldReloadResource(
+                hasResource = resource != null,
+                loadedPaths = loadedResourcePaths,
+                loadedRevision = loadedResourceRevision,
+                targetPaths = payload.resourcePaths,
+                targetRevision = payload.resourceRevision,
+            )
+        ) {
+            Ln.i("MaaRunner: loading resource (revision=${payload.resourceRevision}, paths=${payload.resourcePaths.size})")
+            // 先释放 tasker 再销毁 resource，避免释放期间 tasker 仍引用旧 resource
+            releaseTasker(lib)
             releaseResource(lib)
             val res = lib.MaaResourceCreate() ?: return "MaaResourceCreate 失败"
             lib.MaaResourceAddSink(res, eventSink, null)
@@ -338,8 +349,7 @@ class MaaRunner(private val agentHost: AgentHost) {
             }
             resource = res
             loadedResourcePaths = payload.resourcePaths
-            // 资源换了，绑定关系也得重来
-            releaseTasker(lib)
+            loadedResourceRevision = payload.resourceRevision
         }
 
         prepareAgents(lib, payload)?.let { return it }
@@ -560,6 +570,7 @@ class MaaRunner(private val agentHost: AgentHost) {
         resource?.let(lib::MaaResourceDestroy)
         resource = null
         loadedResourcePaths = emptyList()
+        loadedResourceRevision = ""
     }
 
     private inline fun notify(block: IMaaRunnerCallback.() -> Unit) {
@@ -576,14 +587,14 @@ class MaaRunner(private val agentHost: AgentHost) {
         else -> "invalid($status)"
     }
 
-    private companion object {
+    internal companion object {
         /** MaaInvalidId */
-        const val INVALID_ID = 0L
-        const val BRIDGE_LIBRARY_NAME = "libbridge.so"
+        private const val INVALID_ID = 0L
+        private const val BRIDGE_LIBRARY_NAME = "libbridge.so"
 
         /** 解释器这类 child 冷启动要几秒，超时给宽一点；连不上会整批任务失败，宁可多等 */
-        const val AGENT_CONNECT_TIMEOUT_MILLIS = 30_000L
-        const val TASKER_STOP_POLL_MILLIS = 50L
+        private const val AGENT_CONNECT_TIMEOUT_MILLIS = 30_000L
+        private const val TASKER_STOP_POLL_MILLIS = 50L
 
         /**
          * 让系统分配回环端口；identifier 随即变成实际端口，原样传给 child
@@ -591,6 +602,14 @@ class MaaRunner(private val agentHost: AgentHost) {
          * 代价是同机任何带 INTERNET 权限的应用都能连上这个端口冒充 agent；
          * 但 unix socket 那条在 shell 域下建不出 sock_file，没有别的选择
          */
-        const val AUTO_PORT: Short = 0
+        private const val AUTO_PORT: Short = 0
+
+        internal fun shouldReloadResource(
+            hasResource: Boolean,
+            loadedPaths: List<String>,
+            loadedRevision: String,
+            targetPaths: List<String>,
+            targetRevision: String,
+        ): Boolean = !hasResource || loadedPaths != targetPaths || loadedRevision != targetRevision
     }
 }

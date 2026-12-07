@@ -323,6 +323,7 @@ class MaaFrameworkRunnerPort(
 
         val payload = RunPlanPayload(
             resourcePaths = plan.resource.paths.map { File(piRoot, it).absolutePath },
+            resourceRevision = computeResourceRevision(piRoot),
             screenWidth = width,
             screenHeight = height,
             displayMode = mode.displayMode,
@@ -395,5 +396,30 @@ class MaaFrameworkRunnerPort(
          * 「没在跑」。onFinished 是 oneway 调用，微秒级就该落地，等这么久足够分辨
          */
         const val RECONCILE_GRACE_MS = 2_000L
+
+        private const val RESOURCE_VERSION_MARKER = ".resource-version"
+        private const val INTERFACE_JSON = "interface.json"
+
+        internal fun computeResourceRevision(piRoot: File): String {
+            val piMarkerFile = File(piRoot.parentFile ?: piRoot, PiInstaller.PI_MARKER_NAME)
+            val resMarkerFile = File(piRoot, RESOURCE_VERSION_MARKER)
+            val interfaceFile = File(piRoot, INTERFACE_JSON)
+            val dirModified = runCatching { piRoot.lastModified() }.getOrDefault(0L)
+            val ifaceModified = runCatching { interfaceFile.lastModified() }.getOrDefault(0L)
+            val ifaceLength = runCatching { interfaceFile.length() }.getOrDefault(0L)
+            return listOf(
+                "pi=${readMarker(piMarkerFile)}",
+                "res=${readMarker(resMarkerFile)}",
+                "iface=$ifaceModified:$ifaceLength",
+                "dir=$dirModified",
+            ).joinToString("|")
+        }
+
+        private fun readMarker(file: File): String = runCatching {
+            if (!file.isFile) return@runCatching "none"
+            val text = file.readText().trim()
+            val modified = file.lastModified()
+            "$text@$modified"
+        }.getOrDefault("err")
     }
 }
