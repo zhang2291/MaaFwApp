@@ -4,9 +4,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aliothmoon.maafw.config.ConfigurationResolver
 import com.aliothmoon.maafw.config.UserConfigurationStore
+import com.aliothmoon.maafw.config.passwordFields
+import com.aliothmoon.maafw.config.withPasswordFieldsMarked
+import com.aliothmoon.maafw.config.withSecretFields
 import com.aliothmoon.maafw.R
+import com.aliothmoon.maafw.constant.AppFiles
+import com.aliothmoon.maafw.constant.AppPaths
 import com.aliothmoon.maafw.domain.ConfiguredTask
+import com.aliothmoon.maafw.domain.Diagnostic
 import com.aliothmoon.maafw.domain.DiagnosticSeverity
+import com.aliothmoon.maafw.domain.OptionValue
 import com.aliothmoon.maafw.domain.duplicateTask
 import com.aliothmoon.maafw.domain.renameTask
 import com.aliothmoon.maafw.domain.RunConfiguration
@@ -15,83 +22,102 @@ import com.aliothmoon.maafw.domain.RunConfigurationId
 import com.aliothmoon.maafw.domain.RunMode
 import com.aliothmoon.maafw.domain.UserConfiguration
 import com.aliothmoon.maafw.domain.duplicate
+import com.aliothmoon.maafw.privileged.DISPLAY_CALL_TIMEOUT_MS
 import com.aliothmoon.maafw.privileged.DisplaySizeGateway
 import com.aliothmoon.maafw.privileged.DisplaySizeResult
 import com.aliothmoon.maafw.privileged.PermissionGateway
 import com.aliothmoon.maafw.privileged.PrivilegedServicePort
+import com.aliothmoon.maafw.privileged.RemoteAccessFailure
+import com.aliothmoon.maafw.privileged.remoteAccessMessage
 import com.aliothmoon.maafw.privileged.PrivilegedServiceState
 import com.aliothmoon.maafw.privileged.RemoteAccessState
 import com.aliothmoon.maafw.privileged.ServiceBindResult
 import com.aliothmoon.maafw.privileged.ShizukuReadiness
 import com.aliothmoon.maafw.privileged.SystemPermission
 import com.aliothmoon.maafw.privileged.SystemPermissionState
+import com.aliothmoon.maafw.privileged.callWithTimeout
+import com.aliothmoon.maafw.privileged.ShizukuReadinessStage
 import com.aliothmoon.maafw.project.PiInstallCoordinator
 import com.aliothmoon.maafw.project.ProjectRepository
 import com.aliothmoon.maafw.project.ProjectState
+import com.aliothmoon.maafw.project.ResolvedWelcome
+import com.aliothmoon.maafw.project.WelcomeResolver
 import com.aliothmoon.maafw.domain.ResolvedProjectSession
+import com.aliothmoon.maafw.domain.RemoteBackend
 import com.aliothmoon.maafw.runner.FocusChannel
 import com.aliothmoon.maafw.runner.FocusDispatcher
 import com.aliothmoon.maafw.runner.FocusMessage
+import com.aliothmoon.maafw.runner.GameFpsWatcher
 import com.aliothmoon.maafw.runner.PreviewPort
 import com.aliothmoon.maafw.runner.PreviewTouchMarker
-import com.aliothmoon.maafw.runner.RunLogEntry
+import com.aliothmoon.maafw.runner.RunLogSnapshot
 import com.aliothmoon.maafw.runner.RunLaunchResult
 import com.aliothmoon.maafw.runner.RunLauncher
 import com.aliothmoon.maafw.runner.RunTrigger
+import com.aliothmoon.maafw.runner.ConfirmToken
 import com.aliothmoon.maafw.runner.RunLogRecorder
 import com.aliothmoon.maafw.runner.RunnerCommandResult
 import com.aliothmoon.maafw.runner.RunnerPort
 import com.aliothmoon.maafw.runner.RunnerState
+import com.aliothmoon.maafw.runner.focusPlainText
 import com.aliothmoon.maafw.runner.isBusy
-import com.aliothmoon.maafw.runner.ResolutionPreference
+import com.aliothmoon.maafw.runner.ResolutionPreset
 import com.aliothmoon.maafw.theme.ThemeStyle
 import com.aliothmoon.maafw.i18n.uiTextFormatted
 import com.aliothmoon.maafw.i18n.uiTextFromProject
 import com.aliothmoon.maafw.i18n.uiTextOf
-import com.aliothmoon.maafw.ui.i18n.diagnosticsSummaryUiText
 import com.aliothmoon.maafw.ui.i18n.asUiText
+import com.aliothmoon.maafw.ui.i18n.diagnosticsSummaryUiText
 import com.aliothmoon.maafw.settings.AppSettingsGateway
-import com.aliothmoon.maafw.telemetry.isDebugProjectVersion
 import com.aliothmoon.maafw.MaaDispatchers
 import com.aliothmoon.maafw.i18n.AppLocales
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import timber.log.Timber
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.time.Duration.Companion.seconds
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** app 设置的一次快照；combine 的元数上限是 5，几项设置得先并成一个 */
 private data class SettingsSnapshot(
     val runMode: RunMode,
     val overlayControlMode: OverlayControlMode,
     val screenSaverEnabled: Boolean,
-    val resolutionPreference: ResolutionPreference,
+    val resolutionPreset: ResolutionPreset,
     val debugMode: Boolean,
+    val saveOnError: Boolean = true,
     val themeStyle: ThemeStyle = ThemeStyle.DEFAULT,
-    val env: EnvSnapshot = EnvSnapshot(),
     val quick: QuickSnapshot = QuickSnapshot(),
 )
 
-/** 定时任务解锁那两项；单独一层只为把 combine 的元数压回上限内 */
-private data class EnvSnapshot(
-    val wakeUnlockEnabled: Boolean = false,
-    val wakeCredential: String = "",
-)
 
 /** 快捷面板「自动设置」那两项；同样只为压元数 */
 private data class QuickSnapshot(
     val closeAppAfterTask: Boolean = false,
     val touchPreviewEnabled: Boolean = true,
-    val telemetryEnabled: Boolean = false,
+    val telemetryEnabled: Boolean = true,
 )
 
 /** 提权相关几条流的一次快照；只为把外层 combine 的元数压回 4 以内 */
@@ -119,19 +145,34 @@ class SessionViewModel(
     private val focusDispatcher: FocusDispatcher,
     /** 运行日志的产地；VM 只转发它的流并转达「清空」 */
     private val recorder: RunLogRecorder,
+    /** 后台运行期的实时 FPS；单独转发，不并入聚合 UI 状态 */
+    private val gameFpsWatcher: GameFpsWatcher,
     private val piInstall: PiInstallCoordinator,
+    /** URL 形态的 welcome 要先拉正文才知道看没看过 */
+    private val welcomeResolver: WelcomeResolver,
 ) : ViewModel() {
     private val foregroundGacha = ForegroundGachaGate()
-    private var foregroundGachaTimeout: kotlinx.coroutines.Job? = null
+    private var foregroundGachaTimeout: Job? = null
     internal fun isForegroundGachaPending(token: String): Boolean = foregroundGacha.pending.value?.token == token
     private val foregroundInventory = ForegroundInventoryGate()
-    private var foregroundInventoryTimeout: kotlinx.coroutines.Job? = null
+    private var foregroundInventoryTimeout: Job? = null
     internal fun isForegroundInventoryPending(token: String): Boolean = foregroundInventory.pending.value?.token == token
+
+    /**
+     * 首页「请求权限」在 Shizuku 没装 / 没起时置位：照样弹引导，点过「跳过检查」也弹（照上游 359f49f8）。
+     * 置位期间引导跟着不看跳过的那份就绪状态走，用户去启动了 Shizuku 回来，弹窗自己往下一步走
+     */
+    private val shizukuGuideForced = MutableStateFlow(false)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val shownReadiness: Flow<ShizukuReadiness> = shizukuGuideForced.flatMapLatest { forced ->
+        if (forced) permissionGateway.readinessIgnoringSkip else permissionGateway.readiness
+    }
 
     private val privilegedState: Flow<PrivilegedSnapshot> = combine(
         permissionGateway.state,
         permissionGateway.isGranting,
-        permissionGateway.readiness,
+        shownReadiness,
         permissionGateway.serviceState,
         permissionGateway.systemPermissions,
     ) { access, granting, readiness, service, system ->
@@ -142,16 +183,15 @@ class SessionViewModel(
         appSettings.runMode,
         appSettings.overlayControlMode,
         appSettings.screenSaverEnabled,
-        appSettings.resolutionPreference,
+        appSettings.resolutionPreset,
         appSettings.debugMode,
     ) { runMode, overlayMode, screenSaver, resolution, debug ->
         SettingsSnapshot(runMode, overlayMode, screenSaver, resolution, debug)
     }.combine(appSettings.themeStyle) { snapshot, style ->
         snapshot.copy(themeStyle = style)
+    }.combine(appSettings.saveOnError) { snapshot, save ->
+        snapshot.copy(saveOnError = save)
     }.combine(
-        combine(appSettings.wakeUnlockEnabled, appSettings.wakeCredential, ::EnvSnapshot),
-    ) { snapshot, env -> snapshot.copy(env = env) }
-        .combine(
             combine(
                 appSettings.closeAppAfterTask,
                 appSettings.touchPreviewEnabled,
@@ -160,6 +200,16 @@ class SessionViewModel(
             ),
         ) { snapshot, quick -> snapshot.copy(quick = quick) }
 
+    /** 当前 PI 的公告正文与指纹；未就绪、在拉取或拉取失败时为 null */
+    private val resolvedWelcome = MutableStateFlow<ResolvedWelcome?>(null)
+
+    private val welcomePrompt: Flow<List<String>> =
+        combine(resolvedWelcome, configurationStore.data) { welcome, config ->
+            welcome?.bodies?.takeIf { welcome.fingerprint != config.welcomeFingerprint }.orEmpty()
+        }.distinctUntilChanged()
+
+    /** 失效的 resource 选择写回 null 后 Resolver 不再报，这条提示只留在本进程里，重开即丢 */
+    private val staleResourceNotice = MutableStateFlow<Diagnostic?>(null)
 
     val uiState: StateFlow<SessionUiState> = combine(
         projectRepository.state,
@@ -172,10 +222,19 @@ class SessionViewModel(
     }.flowOn(MaaDispatchers.Default) // resolve 属重计算，不占用主线程
         .combine(permissionGateway.watchdogState) { base, wd -> base.copy(watchdogState = wd) }
         .combine(piInstall.state) { base, install -> base.copy(piInstallState = install) }
+        .combine(welcomePrompt) { base, welcome -> base.copy(welcomePrompt = welcome) }
         .combine(runLauncher.gachaOwner) { base, owner -> base.copy(gachaCollecting = owner != null) }
         .combine(foregroundGacha.pending) { base, pending -> base.copy(gachaCollecting = base.gachaCollecting || pending != null) }
         .combine(runLauncher.inventoryOwner) { base, owner -> base.copy(inventoryCollecting = owner != null) }
         .combine(foregroundInventory.pending) { base, pending -> base.copy(inventoryCollecting = base.inventoryCollecting || pending != null) }
+        .combine(staleResourceNotice) { base, notice ->
+            // 写回落定前 Resolver 自己还在报同一条，不去重会闪出两行
+            if (notice == null || base.projectState !is ProjectState.Ready || notice in base.sessionDiagnostics) {
+                base
+            } else {
+                base.copy(sessionDiagnostics = listOf(notice) + base.sessionDiagnostics)
+            }
+        }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
@@ -188,13 +247,19 @@ class SessionViewModel(
      */
     val previewMarkers: StateFlow<List<PreviewTouchMarker>> = previewPort.markers
 
+    /** 预览面按它重建，见 [PreviewPort.surfaceEpoch] */
+    val previewSurfaceEpoch: StateFlow<Int> = previewPort.surfaceEpoch
+
+    /** FPS 每秒更新，独立成流避免整棵 UI 树跟着重组 */
+    val gameFps: StateFlow<Float?> = gameFpsWatcher.fps
+
     /**
      * 运行日志，同样单独一条流：一次长跑上千条，混进聚合态会让整棵树按日志频率重组
      *
      * 合成与落盘都在进程级的 [RunLogRecorder] 里，这里只是转发——挂在 VM 上时切语言
      * Activity 一重建日志就没了，定时触发更是压根没有 VM
      */
-    val runLog: StateFlow<List<RunLogEntry>> = recorder.runLog
+    val runLog: StateFlow<RunLogSnapshot> = recorder.runLog
 
     /** 当前阶段只作文字展示；节点数量不是任务内部可计算的总进度。 */
     val runStatus: StateFlow<String?> = recorder.liveUpdateStatus
@@ -212,10 +277,22 @@ class SessionViewModel(
     // Intent 串行消费，保证配置写入不交错
     private val intents = Channel<SessionIntent>(Channel.UNLIMITED)
 
+    private var reinstallJob: Job? = null
+    private var closeTargetJob: Job? = null
+    private var startJob: Job? = null
+
+    /** 运行中到的语言切换；这一轮结束时补重载，否则 PI 文案停在旧语言直到进程重启 */
+    private val localeReloadPending = AtomicBoolean(false)
+
     init {
+        viewModelScope.launch {
+            runnerPort.state.map { it.phase.isBusy }.distinctUntilChanged().collect { busy ->
+                if (!busy && localeReloadPending.compareAndSet(true, false)) projectRepository.reload()
+            }
+        }
         // 解包在前、加载在后；解包没成不要 reload，半包会被当成已解包
         viewModelScope.launch {
-            if (piInstall.ensureInstalled()) projectRepository.reload()
+            if (piInstall.ensureInstalled()) projectRepository.ensureLoaded()
         }
         viewModelScope.launch {
             for (intent in intents) handle(intent)
@@ -224,13 +301,40 @@ class SessionViewModel(
             focusDispatcher.resolved.collect { focus -> dispatchFocus(focus) }
         }
         viewModelScope.launch {
+            projectRepository.state
+                .map { project ->
+                    (project as? ProjectState.Ready)?.definition?.let { it.metadata to it.version }
+                }
+                .distinctUntilChanged()
+                .collectLatest { current ->
+                    resolvedWelcome.value = null
+                    resolvedWelcome.value = current?.let { (metadata, version) ->
+                        welcomeResolver.resolve(metadata, version)
+                    }
+                }
+        }
+        viewModelScope.launch {
             combine(projectRepository.state, configurationStore.data) { p, c -> p to c }
                 .collect { (project, config) ->
-                    if (project is ProjectState.Ready && !config.initialized) {
+                    if (project !is ProjectState.Ready) return@collect
+                    val definition = project.definition
+                    val staleResource = ConfigurationResolver.staleResourceSelection(definition, config)
+                    if (!config.initialized) {
                         configurationStore.update { current ->
                             if (current.initialized) current
-                            else ConfigurationResolver.initialize(project.definition, current)
+                            else ConfigurationResolver.initialize(definition, current)
                         }
+                    } else if (staleResource != null) {
+                        // PI 更新后 resource 改名或下架：存的名字清成 null（跟随第一个），提示只留本进程
+                        Timber.w("stored resource %s is no longer declared, cleared", config.activeResourceName)
+                        staleResourceNotice.value = staleResource
+                        configurationStore.update { current ->
+                            if (ConfigurationResolver.staleResourceSelection(definition, current) == null) current
+                            else current.copy(activeResourceName = null)
+                        }
+                    } else if (config.withPasswordFieldsMarked(definition) !== config) {
+                        // PI 更新后才把某个字段改成 password：旧配置里的明文补上标记，这一次写回就加密了
+                        configurationStore.update { it.withPasswordFieldsMarked(definition) }
                     }
                 }
         }
@@ -247,9 +351,23 @@ class SessionViewModel(
      * 拿不到 VM。三档各收各的，同一条 focus 因此可能同时走三条路，这是协议本来的语义
      */
     private fun dispatchFocus(focus: FocusMessage) {
-        if (FocusChannel.Toast in focus.channels) {
-            emitEffect(SessionEffect.ShowMessage(uiTextFromProject(focus.content)))
-        }
+        if (FocusChannel.Toast !in focus.channels) return
+        // snackbar 是纯文本面；只有一张图的模板剥完记号什么都不剩，不弹空条
+        val text = focusPlainText(focus.content).ifEmpty { return }
+        emitEffect(SessionEffect.ShowMessage(uiTextFromProject(text)))
+    }
+
+    /** 写入口当场补 password 标记：等加载时的迁移去补的话，这一笔会先以明文落一次盘 */
+    private fun OptionValue.secured(optionName: String): OptionValue {
+        val definition = (projectRepository.state.value as? ProjectState.Ready)?.definition ?: return this
+        return withSecretFields(definition.passwordFields()[optionName])
+    }
+
+    /** Android 上跑不了的任务不让加、不让勾；UI 已锁住，这里兜住所有入口 */
+    private fun isTaskSupported(taskName: String): Boolean {
+        val definition = (projectRepository.state.value as? ProjectState.Ready)?.definition ?: return true
+        val task = definition.task(taskName) ?: return true
+        return ConfigurationResolver.isControllerSupported(definition, task)
     }
 
     // resolve 只依赖 (project, config)；runner tick 触发 combine 时复用缓存
@@ -279,6 +397,7 @@ class SessionViewModel(
             runner = runner,
             themeMode = config.themeMode,
             debugMode = settings.debugMode,
+            saveOnError = settings.saveOnError,
             themeStyle = settings.themeStyle,
             runMode = runMode,
             overlayControlMode = settings.overlayControlMode,
@@ -286,9 +405,7 @@ class SessionViewModel(
             closeAppAfterTask = settings.quick.closeAppAfterTask,
             touchPreviewEnabled = settings.quick.touchPreviewEnabled,
             telemetryEnabled = settings.quick.telemetryEnabled,
-            wakeUnlockEnabled = settings.env.wakeUnlockEnabled,
-            wakeCredential = settings.env.wakeCredential,
-            resolutionPreference = settings.resolutionPreference,
+            resolutionPreset = settings.resolutionPreset,
             remoteAccess = privileged.access,
             remoteAccessGranting = privileged.granting,
             shizukuReadiness = privileged.readiness,
@@ -301,19 +418,24 @@ class SessionViewModel(
         return base.copy(
             projectMetadata = metadata,
             telemetryDeclared = project.definition.telemetry != null,
-            telemetryLockedByVersion = isDebugProjectVersion(project.definition.version),
-            welcomePrompt = metadata.welcome
-                ?.takeIf { metadata.welcomeFingerprint != config.welcomeFingerprint },
-            configurationList = session.configurationList.map { it.copy(tasks = it.tasks.filterNot { task -> task.taskName in setOf("抽卡记录", "仓库识别") }) },
-            activeConfiguration = session.activeConfiguration?.let { it.copy(tasks = it.tasks.filterNot { task -> task.taskName in setOf("抽卡记录", "仓库识别") }) },
+            configurationList = session.configurationList.map {
+                it.copy(tasks = it.tasks.filterNot { task -> task.taskName in HIDDEN_TOOL_TASKS })
+            },
+            activeConfiguration = session.activeConfiguration?.let {
+                it.copy(tasks = it.tasks.filterNot { task -> task.taskName in HIDDEN_TOOL_TASKS })
+            },
             taskCatalog = session.taskCatalog.mapNotNull { group ->
-                group.copy(tasks = group.tasks.filterNot { it.taskName in setOf("抽卡记录", "仓库识别") }).takeIf { it.tasks.isNotEmpty() }
+                group.copy(tasks = group.tasks.filterNot { it.taskName in HIDDEN_TOOL_TASKS })
+                    .takeIf { it.tasks.isNotEmpty() }
             },
             globalOptions = session.globalOptions,
+            settingSections = session.settingSections,
             resourceOptions = session.resourceOptions,
+            controllerOptions = session.controllerOptions,
+            templates = session.templates,
             environment = session.environment,
             sessionDiagnostics = session.diagnostics,
-            previewResolution = settings.resolutionPreference.resolution,
+            previewResolution = settings.resolutionPreset.resolution,
         )
     }
 
@@ -325,6 +447,12 @@ class SessionViewModel(
 
             is SessionIntent.CreateFromTemplate -> guarded {
                 val definition = (projectRepository.state.value as? ProjectState.Ready)?.definition
+                val config = configurationStore.data.first()
+                val controller = definition?.controller(config.activeControllerName)
+                val template = definition?.templates?.firstOrNull { it.name == intent.templateName }
+                if (template != null && controller != null && !template.runsOn(controller)) {
+                    return@guarded
+                }
                 val created = definition?.let {
                     ConfigurationResolver.createFromTemplate(
                         definition = it,
@@ -384,7 +512,7 @@ class SessionViewModel(
 
             is SessionIntent.ConfirmAddTasks -> guarded {
                 mutateConfiguration(intent.configurationId) { configuration ->
-                    val added = intent.orderedTaskNames.map { ConfiguredTask(taskName = it) }
+                    val added = intent.orderedTaskNames.filter(::isTaskSupported).map { ConfiguredTask(taskName = it) }
                     configuration.copy(tasks = configuration.tasks + added)
                 }
             }
@@ -409,7 +537,9 @@ class SessionViewModel(
             }
 
             is SessionIntent.ToggleTask -> guarded {
-                mutateTask(intent.configurationId, intent.taskInstanceId) { it.copy(enabled = intent.enabled) }
+                mutateTask(intent.configurationId, intent.taskInstanceId) {
+                    if (intent.enabled && !isTaskSupported(it.taskName)) it else it.copy(enabled = intent.enabled)
+                }
             }
 
             is SessionIntent.MoveTask -> guarded {
@@ -424,14 +554,16 @@ class SessionViewModel(
             }
 
             is SessionIntent.SetTaskOption -> guarded {
+                val value = intent.value.secured(intent.optionName)
                 mutateTask(intent.configurationId, intent.taskInstanceId) { task ->
-                    task.copy(optionValues = task.optionValues + (intent.optionName to intent.value))
+                    task.copy(optionValues = task.optionValues + (intent.optionName to value))
                 }
             }
 
             is SessionIntent.SetGlobalOption -> guarded {
+                val value = intent.value.secured(intent.optionName)
                 configurationStore.update {
-                    it.copy(globalOptionValues = it.globalOptionValues + (intent.optionName to intent.value))
+                    it.copy(globalOptionValues = it.globalOptionValues + (intent.optionName to value))
                 }
             }
 
@@ -439,17 +571,38 @@ class SessionViewModel(
                 val known = (projectRepository.state.value as? ProjectState.Ready)
                     ?.definition?.resources?.any { it.name == intent.resourceName } == true
                 if (!known) return@guarded
+                val value = intent.value.secured(intent.optionName)
                 configurationStore.update { config ->
                     val current = config.resourceOptionValues[intent.resourceName].orEmpty()
                     config.copy(
                         resourceOptionValues = config.resourceOptionValues +
-                            (intent.resourceName to (current + (intent.optionName to intent.value))),
+                            (intent.resourceName to (current + (intent.optionName to value))),
+                    )
+                }
+            }
+
+            is SessionIntent.SetControllerOption -> guarded {
+                val known = (projectRepository.state.value as? ProjectState.Ready)
+                    ?.definition?.controllers?.any { it.name == intent.controllerName } == true
+                if (!known) return@guarded
+                val value = intent.value.secured(intent.optionName)
+                configurationStore.update { config ->
+                    val current = config.controllerOptionValues[intent.controllerName].orEmpty()
+                    config.copy(
+                        controllerOptionValues = config.controllerOptionValues +
+                            (intent.controllerName to (current + (intent.optionName to value))),
                     )
                 }
             }
 
             is SessionIntent.SelectResource -> guarded {
                 configurationStore.update { it.copy(activeResourceName = intent.resourceName) }
+                // 用户自己选过了，「已回退到 X」那句不再成立
+                staleResourceNotice.value = null
+            }
+
+            is SessionIntent.SelectController -> guarded {
+                configurationStore.update { it.copy(activeControllerName = intent.controllerName) }
             }
 
             // 展示偏好不锁配置、不改变 Definition/RunPlan
@@ -463,16 +616,12 @@ class SessionViewModel(
                 if (intent.enabled) emitEffect(SessionEffect.RestartApp)
             }
 
+            // 环境开关：每轮 setup 后现读，运行中改不影响本轮已冻结的状态
+            is SessionIntent.SetSaveOnError ->
+                appSettings.setSaveOnError(intent.enabled)
+
             is SessionIntent.SetThemeStyle ->
                 appSettings.setThemeStyle(intent.style)
-
-            // 环境开关不走 guarded：改的是下一轮的事，运行中改不影响本轮
-            // （挂载物的条件在 engage 时就冻结了）
-            is SessionIntent.SetWakeUnlockEnabled ->
-                appSettings.setWakeUnlockEnabled(intent.enabled)
-
-            is SessionIntent.SetWakeCredential ->
-                appSettings.setWakeCredential(intent.credential)
 
 
             // 运行模式在 prepare 阶段读一次就固定，运行中改会让这轮的屏与下轮的判定对不上
@@ -484,8 +633,8 @@ class SessionViewModel(
                 appSettings.setOverlayControlMode(intent.mode)
             }
 
-            is SessionIntent.SetResolutionPreference -> guarded {
-                appSettings.setResolutionPreference(intent.preference)
+            is SessionIntent.SetResolutionPreset -> guarded {
+                appSettings.setResolutionPreset(intent.preset)
             }
 
             // 以下几项都不走 guarded：改的是环境动作，与运行配置无关，
@@ -506,12 +655,10 @@ class SessionViewModel(
             SessionIntent.ApplyForegroundResolution -> applyForegroundResolution()
             SessionIntent.ResetForegroundResolution -> resetForegroundResolution()
             SessionIntent.ShowScreenSaver -> emitEffect(SessionEffect.ShowScreenSaver)
-            // 关目标应用即停虚拟屏：屏没了应用跟着退，不必让 app 侧知道包名
-            // serviceOrNull 而不是 useService：一颗次级按钮，不值得为它弹授权请求
-            SessionIntent.CloseTargetApp -> servicePort.serviceOrNull()?.let { service ->
-                runCatching { service.stopVirtualDisplay() }
-                    .onFailure { Timber.w(it, "stopVirtualDisplay failed") }
-            }
+            SessionIntent.CaptureVirtualDisplay -> captureVirtualDisplay()
+            SessionIntent.CloseTargetApp ->
+                if (locked()) emitEffect(SessionEffect.ConfirmCloseTargetApp) else launchCloseTargetApp()
+            SessionIntent.CloseTargetAppConfirmed -> launchCloseTargetApp()
 
             // 语言切换会触发 PI 重载（翻译加载期物化），运行中同样拦截
             is SessionIntent.SetLanguage -> guarded {
@@ -522,26 +669,39 @@ class SessionViewModel(
                 projectRepository.reload()
             }
 
+            SessionIntent.LocaleChanged -> reloadForLocale()
+
             SessionIntent.DismissWelcome -> {
-                val fingerprint = (projectRepository.state.value as? ProjectState.Ready)
-                    ?.definition?.metadata?.welcomeFingerprint
+                val fingerprint = resolvedWelcome.value?.fingerprint
                 if (fingerprint != null) {
                     configurationStore.update { it.copy(welcomeFingerprint = fingerprint) }
                 }
             }
 
+            // whenIdle 要等上一轮连收尾都走完，可能几小时：放进循环里等，「停止」就一直排在后面
             SessionIntent.ReinstallPi -> guarded {
-                if (piInstall.reinstall()) projectRepository.reload()
+                if (reinstallJob?.isActive != true) {
+                    reinstallJob = viewModelScope.launch {
+                        runLauncher.whenIdle { if (piInstall.reinstall()) projectRepository.reload() }
+                    }
+                }
             }
 
-            is SessionIntent.Start -> start(intent.surface)
+            is SessionIntent.Start -> launchStart(intent)
             SessionIntent.Stop -> {
                 foregroundInventory.cancel()
                 foregroundInventoryTimeout?.cancel()
                 foregroundGacha.cancel()
                 foregroundGachaTimeout?.cancel()
-                if (runLauncher.inventoryOwner.value != null) runLauncher.stopInventory() else if (runLauncher.gachaOwner.value != null) runLauncher.stopGacha() else stop()
+                if (runLauncher.inventoryOwner.value != null) {
+                    runLauncher.stopInventory()
+                } else if (runLauncher.gachaOwner.value != null) {
+                    runLauncher.stopGacha()
+                } else {
+                    stop()
+                }
             }
+
             is SessionIntent.StartGachaCollection -> viewModelScope.launch { startGacha(intent) }
             SessionIntent.StopGachaCollection -> {
                 foregroundGacha.cancel()
@@ -559,7 +719,7 @@ class SessionViewModel(
                 if (request != null) {
                     foregroundGachaTimeout?.cancel()
                     if (appSettings.runMode.value == RunMode.FOREGROUND) {
-                        viewModelScope.launch { start(TaskSurface.InApp, request, foregroundGachaConfirmed = true) }
+                        viewModelScope.launch { start(TaskSurface.InApp, emptySet(), null, gacha = request, foregroundGachaConfirmed = true) }
                     }
                 }
             }
@@ -581,7 +741,7 @@ class SessionViewModel(
                 if (request != null) {
                     foregroundInventoryTimeout?.cancel()
                     if (appSettings.runMode.value == RunMode.FOREGROUND) {
-                        viewModelScope.launch { start(TaskSurface.InApp, inventory = true, foregroundGachaConfirmed = true) }
+                        viewModelScope.launch { start(TaskSurface.InApp, emptySet(), null, inventory = true, foregroundGachaConfirmed = true) }
                     }
                 }
             }
@@ -597,9 +757,11 @@ class SessionViewModel(
             }
 
             // 提权一律不走 guarded：它不改 UserConfiguration，运行中断了连也得能重授
-            SessionIntent.RequestRemoteAccess -> permissionGateway.requestRemoteAccess()
+            SessionIntent.RequestRemoteAccess -> requestRemoteAccess()
             SessionIntent.TogglePrivilegedService -> togglePrivilegedService()
-            SessionIntent.SkipShizukuCheck -> permissionGateway.skipShizukuCheck()
+            // 强制弹出来的那次关掉只是收起：用户早就点过跳过，不必再写一遍
+            SessionIntent.SkipShizukuCheck ->
+                if (shizukuGuideForced.value) shizukuGuideForced.value = false else permissionGateway.skipShizukuCheck()
             SessionIntent.InstallShizuku -> emitEffect(SessionEffect.InstallShizuku)
             SessionIntent.OpenShizuku -> emitEffect(SessionEffect.OpenShizuku)
             is SessionIntent.RequestSystemPermission -> requestSystemPermission(intent.permission)
@@ -610,9 +772,63 @@ class SessionViewModel(
         }
     }
 
+    /**
+     * 先强停看门狗盯着的目标应用，再停虚拟屏：只停屏的话按钮名不副实，应用还在后台活着。
+     * 没有目标包（还没跑过一轮）或强停失败都照样关屏——屏一没，屏上的应用也跟着走
+     *
+     * 只用现成连接：一颗次级按钮，不值得为它弹授权请求
+     */
+    /** 收尾卡住时要等到判卡（15s 起），不能占着 intent 循环；连点只跑一次 */
+    private fun launchCloseTargetApp() {
+        if (closeTargetJob?.isActive == true) return
+        closeTargetJob = viewModelScope.launch { closeTargetApp() }
+    }
+
+    private suspend fun closeTargetApp() {
+        val service = servicePort.serviceOrNull() ?: return
+        val stopped = servicePort.callWithTimeout(CLOSE_TARGET_TIMEOUT) { it.stopTargetApp() }
+        if (stopped != true) Timber.w("stopTargetApp did not succeed (%s), closing the display anyway", stopped)
+        try {
+            servicePort.callOrRestart(service, "stopVirtualDisplay", DISPLAY_CALL_TIMEOUT_MS) { it.stopVirtualDisplay() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 卡死已重启特权进程、进程已死，两种情况屏都随进程没了
+            Timber.w(e, "stopVirtualDisplay failed")
+        }
+    }
+
+    private suspend fun captureVirtualDisplay() {
+        if (appSettings.runMode.value != RunMode.BACKGROUND) {
+            emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.msg_screenshot_failed)))
+            return
+        }
+
+        val dir = File(AppPaths.LOG_DIR, AppFiles.MANUAL_SCREENSHOT_DIR)
+        val target = File(dir, "manual_${SCREENSHOT_STAMP.format(Date())}.png")
+        val saved = servicePort.callWithTimeout(CAPTURE_TIMEOUT) {
+            it.saveDisplayFrame(target.absolutePath).also { pruneManualScreenshots(dir) }
+        } == true
+
+        emitEffect(
+            SessionEffect.ShowMessage(
+                uiTextOf(if (saved) R.string.msg_screenshot_saved else R.string.msg_screenshot_failed),
+            ),
+        )
+    }
+
+    private fun pruneManualScreenshots(dir: File) {
+        dir.listFiles()
+            ?.filter { it.isFile }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(MANUAL_SCREENSHOT_KEEP)
+            ?.forEach { it.delete() }
+    }
+
     /** Screen 禁用之外的第二层写锁：写入前再读 RunnerState */
     private suspend fun guarded(block: suspend () -> Unit) {
-        if (locked()) {
+        // 起跑在循环外：检查与挂载那段 phase 还没 busy，计划却已按当时的配置冻好，这时写进去界面就和在跑的对不上
+        if (locked() || startJob?.isActive == true) {
             emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.msg_locked_while_running)))
             return
         }
@@ -620,6 +836,16 @@ class SessionViewModel(
     }
 
     private fun locked(): Boolean = runnerPort.state.value.phase.isBusy
+
+    private suspend fun reloadForLocale() {
+        if (!locked()) {
+            projectRepository.reload()
+            return
+        }
+        localeReloadPending.set(true)
+        // 记账与这一轮落回 Idle 可能前后脚：收集器已经过去了的话，这里自己补
+        if (!locked() && localeReloadPending.compareAndSet(true, false)) projectRepository.reload()
+    }
 
     private suspend fun appendAndActivate(configuration: RunConfiguration) {
         configurationStore.update { config ->
@@ -669,7 +895,7 @@ class SessionViewModel(
     }
 
     /**
-     * 断开只是解绑，特权进程本体还在（它有自己的看门狗）
+     * 断开会 destroy 特权进程，在跑的那一轮随之结束，Runner 见到 Disconnected 自己收回
      * 运行中不拦：跑飞了的时候用户就该能一脚踹开这条连接
      */
     private suspend fun togglePrivilegedService() {
@@ -680,10 +906,10 @@ class SessionViewModel(
         val message = when (val result = permissionGateway.bindService()) {
             ServiceBindResult.Started, ServiceBindResult.AlreadyConnected -> return
             is ServiceBindResult.BackendUnavailable ->
-                uiTextOf(R.string.msg_backend_unavailable, result.backend.display)
+                remoteAccessMessage(result.backend, RemoteAccessFailure.UNAVAILABLE)
 
             is ServiceBindResult.AuthRejected ->
-                uiTextOf(R.string.msg_backend_auth_rejected, result.backend.display)
+                remoteAccessMessage(result.backend, RemoteAccessFailure.NOT_GRANTED)
 
             is ServiceBindResult.Failed -> uiTextOf(R.string.msg_bind_service_failed, result.reason)
         }
@@ -732,16 +958,31 @@ class SessionViewModel(
     }
 
     /**
+     * 准备阶段要连特权进程、建虚拟屏，几十秒起：放进 intent 循环里等的话，「停止」与预览操作全排在它后面。
+     * 连点只受理一次，并发起跑本来也会被 RunLauncher 的闸门挡下
+     */
+    private fun launchStart(intent: SessionIntent.Start) {
+        if (startJob?.isActive == true) return
+        startJob = viewModelScope.launch { start(intent.surface, intent.acknowledged, intent.startFromInstanceId) }
+    }
+
+    /**
      * 发起本身在 [RunLauncher]（进程级，定时触发共用同一条）；这里只把结局翻成 UI 消息
      *
      * 前台拦截分两层：这里拦应用内入口（前台模式没有应用内的预览环境），
      * ForegroundModePrecheck 拦定时（没人看着的那轮不占主屏）；悬浮窗手动放行
      */
     private suspend fun startGacha(intent: SessionIntent.StartGachaCollection) {
-        if (runnerPort.state.value.phase.isBusy || runLauncher.gachaOwner.value != null || foregroundGacha.pending.value != null || runLauncher.inventoryOwner.value != null || foregroundInventory.pending.value != null) return
+        if (runnerPort.state.value.phase.isBusy ||
+            startJob?.isActive == true ||
+            runLauncher.gachaOwner.value != null ||
+            foregroundGacha.pending.value != null ||
+            runLauncher.inventoryOwner.value != null ||
+            foregroundInventory.pending.value != null
+        ) return
         val request = com.aliothmoon.maafw.runner.GachaCollectionRequest(intent.categoryId, intent.stopOnKnown)
         if (appSettings.runMode.value != RunMode.FOREGROUND) {
-            start(TaskSurface.InApp, request)
+            start(TaskSurface.InApp, emptySet(), null, gacha = request)
             return
         }
         val access = permissionGateway.state.value
@@ -761,10 +1002,16 @@ class SessionViewModel(
     }
 
     private suspend fun startInventory() {
-        if (runnerPort.state.value.phase.isBusy || runLauncher.gachaOwner.value != null || foregroundGacha.pending.value != null || runLauncher.inventoryOwner.value != null || foregroundInventory.pending.value != null) return
+        if (runnerPort.state.value.phase.isBusy ||
+            startJob?.isActive == true ||
+            runLauncher.gachaOwner.value != null ||
+            foregroundGacha.pending.value != null ||
+            runLauncher.inventoryOwner.value != null ||
+            foregroundInventory.pending.value != null
+        ) return
         val request = Unit
         if (appSettings.runMode.value != RunMode.FOREGROUND) {
-            start(TaskSurface.InApp, inventory = true)
+            start(TaskSurface.InApp, emptySet(), null, inventory = true)
             return
         }
         val access = permissionGateway.state.value
@@ -782,14 +1029,32 @@ class SessionViewModel(
         emitEffect(SessionEffect.ReturnToGameForInventory(pending.token))
     }
 
-    private suspend fun start(surface: TaskSurface, gacha: com.aliothmoon.maafw.runner.GachaCollectionRequest? = null, foregroundGachaConfirmed: Boolean = false, inventory: Boolean = false) {
+    private suspend fun start(
+        surface: TaskSurface,
+        acknowledged: Set<ConfirmToken> = emptySet(),
+        startFromInstanceId: String? = null,
+        gacha: com.aliothmoon.maafw.runner.GachaCollectionRequest? = null,
+        foregroundGachaConfirmed: Boolean = false,
+        inventory: Boolean = false,
+    ) {
         if (surface == TaskSurface.InApp && appSettings.runMode.value == RunMode.FOREGROUND && !((gacha != null || inventory) && foregroundGachaConfirmed)) {
             emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.runner_foreground_blocked)))
             return
         }
+        // 悬浮窗里弹不了确认框：提醒类照跑，由运行日志兜底
+        val trigger = when (surface) {
+            TaskSurface.InApp -> RunTrigger.Manual
+            TaskSurface.Overlay -> RunTrigger.Overlay
+        }
         val launchResult = try {
-            runLauncher.launch(RunTrigger.Manual, gacha = gacha, inventory = inventory)
-        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            runLauncher.launch(
+                trigger = trigger,
+                acknowledged = acknowledged,
+                startFromInstanceId = startFromInstanceId,
+                gacha = gacha,
+                inventory = inventory,
+            )
+        } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
             if (gacha == null && !inventory) throw error
@@ -797,13 +1062,19 @@ class SessionViewModel(
             return
         }
         when (val result = launchResult) {
-            // 手动发起不传 requestId，这条到不了
-            RunLaunchResult.Started -> viewModelScope.launch {
-                // 启动只代表已受理；等真实终态再提示，取消和启动后失败各用自己的结果。
-                val settled = runnerPort.state.first { !it.phase.isBusy }
-                settled.latestResult?.let { emitEffect(SessionEffect.ShowMessage(it.asUiText())) }
+            RunLaunchResult.Started -> {
+                if (gacha == null && !inventory) {
+                    emitEffect(SessionEffect.ShowRunLog(surface))
+                }
+                viewModelScope.launch {
+                    // 启动只代表已受理；等真实终态再提示，取消和启动后失败各用自己的结果。
+                    val settled = runnerPort.state.first { !it.phase.isBusy }
+                    settled.latestResult?.let { emitEffect(SessionEffect.ShowMessage(it.asUiText())) }
+                }
             }
-            RunLaunchResult.DuplicateRequest -> Unit
+
+            // 手动发起不传 requestId、不排队，这两条到不了
+            RunLaunchResult.DuplicateRequest, RunLaunchResult.QueueTimedOut -> Unit
 
             RunLaunchResult.ProjectNotReady ->
                 emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.msg_project_not_loaded)))
@@ -835,11 +1106,25 @@ class SessionViewModel(
             is RunLaunchResult.Blocked ->
                 emitEffect(SessionEffect.ShowMessage(result.reason))
 
-            // 确认框等第一道会问的检查落地时再补；现在没有检查产生这个分支，
-            // 先原样把问题呈出来，不做无人生产的 UI
             is RunLaunchResult.NeedsConfirmation ->
-                emitEffect(SessionEffect.ShowMessage(result.prompt))
+                emitEffect(SessionEffect.ConfirmStart(result.prompt, acknowledged + result.token, startFromInstanceId))
         }
+    }
+
+    /**
+     * 差授权就直接请求；Shizuku 没装 / 没起时请求只会白返回 false、界面毫无反应，改弹引导。
+     * Root 各家管理器不同，引导不了，照旧直接请求
+     */
+    private suspend fun requestRemoteAccess() {
+        if (permissionGateway.state.value.configuredBackend == RemoteBackend.SHIZUKU) {
+            val stage = permissionGateway.resolveReadinessIgnoringSkip().stage
+            if (stage == ShizukuReadinessStage.NotInstalled || stage == ShizukuReadinessStage.NotRunning) {
+                shizukuGuideForced.value = true
+                return
+            }
+        }
+        shizukuGuideForced.value = false
+        permissionGateway.requestRemoteAccess()
     }
 
     private suspend fun stop() {
@@ -848,5 +1133,14 @@ class SessionViewModel(
             is RunnerCommandResult.Rejected ->
                 emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.msg_cannot_stop, command.reason)))
         }
+    }
+
+    private companion object {
+        // 整帧 PNG 编码在特权进程里做，高分辨率下要几百毫秒
+        val CAPTURE_TIMEOUT = 5.seconds
+        val CLOSE_TARGET_TIMEOUT = 5.seconds
+        const val MANUAL_SCREENSHOT_KEEP = 20
+        val SCREENSHOT_STAMP = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+        val HIDDEN_TOOL_TASKS = setOf("抽卡记录", "仓库识别")
     }
 }

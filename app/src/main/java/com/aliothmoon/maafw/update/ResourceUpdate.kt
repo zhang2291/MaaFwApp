@@ -310,10 +310,17 @@ class ResourceUpdateService(
         "https://raw.githubusercontent.com/$repository/$MANIFEST_BRANCH/$MANIFEST_FILE"
 
     private fun isOlderResource(remote: String, current: String?): Boolean {
-        // 兼容现有 yyyyMMdd-HHmmss 发布版本以及语义版本；无版本标记的旧 APK 仍可升级。
-        val installed = current?.let(UpdateVersion::parse) ?: return false
-        val available = UpdateVersion.parse(remote) ?: return false
-        return available < installed
+        // 兼容 yyyyMMdd-HHmmss 时间戳（含带前导零的时分秒）以及语义版本；无版本标记的旧 APK 仍可升级。
+        val installed = current?.trim()?.takeIf(String::isNotEmpty) ?: return false
+        val available = remote.trim().takeIf(String::isNotEmpty) ?: return false
+        val installedTs = TIMESTAMP_VERSION_PATTERN.matchEntire(installed)
+        val availableTs = TIMESTAMP_VERSION_PATTERN.matchEntire(available)
+        if (installedTs != null && availableTs != null) {
+            return available < installed
+        }
+        val installedSemver = UpdateVersion.parse(installed) ?: return false
+        val availableSemver = UpdateVersion.parse(available) ?: return false
+        return availableSemver < installedSemver
     }
 
     private fun normalizeDigest(raw: String?): String? {
@@ -344,6 +351,7 @@ class ResourceUpdateService(
         const val PROGRESS_INTERVAL = 512 * 1024
         const val SHA_256 = "SHA-256"
         val REPOSITORY_PATTERN = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
+        val TIMESTAMP_VERSION_PATTERN = Regex("""^\d{8}-\d{6}$""")
         val DIGEST_PATTERN = Regex("""^[0-9a-f]{64}$""")
         val UNSAFE_FILE_NAME = Regex("""[^A-Za-z0-9._-]""")
     }

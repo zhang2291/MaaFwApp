@@ -9,6 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -62,6 +65,38 @@ class RunSessionLogStoreTest {
         assertEquals(RunSessionOutcome.COMPLETED, (records[3] as RunSessionRecord.Footer).outcome)
     }
 
+    @Test
+    fun `task marks round trip and plain lines do not spell out a null mark`() = runBlocking {
+        val mark = RunLogTaskMark(RunLogTaskEdge.Failed, "清体力")
+        val writer = checkNotNull(store.open(START, listOf("清体力")))
+        writer.write(
+            listOf(
+                RunSessionRecord.Line(START + 1, RunLogKind.Error, "任务失败: 清体力", task = mark),
+                RunSessionRecord.Line(START + 2, RunLogKind.Info, "好的"),
+            ),
+        )
+        writer.close()
+        val file = sessionFiles().single()
+
+        val lines = store.read(file.name).filterIsInstance<RunSessionRecord.Line>()
+        assertEquals(mark, lines[0].task)
+        assertNull(lines[1].task)
+        // 上千行里只有起止几行有标记，空值写成 "task":null 是白占体积
+        assertFalse(file.readLines().last().contains("\"task\""))
+    }
+
+    /** 旧版本写的行没有 task 字段，照样解得出来，详情页据此退回平铺 */
+    @Test
+    fun `lines written before task marks still decode`() = runBlocking {
+        checkNotNull(store.open(START, listOf("a"))).close()
+        val file = sessionFiles().single()
+        file.appendText("""{"type":"line","atMillis":1,"kind":"Info","text":"任务开始: a","detail":null}""" + "\n")
+
+        val line = store.read(file.name).filterIsInstance<RunSessionRecord.Line>().single()
+        assertEquals("任务开始: a", line.text)
+        assertNull(line.task)
+    }
+
     /** 摘要全部来自文件名，列表页因此不必读内容 */
     @Test
     fun `the summary comes from the file name`() = runBlocking {
@@ -71,6 +106,19 @@ class RunSessionLogStoreTest {
         assertEquals(3, info.taskCount)
         assertEquals(START / 1000, info.startedAt / 1000)
         assertTrue(info.sizeBytes > 0)
+    }
+
+    @Test
+    fun `same-second sessions with the same task count get distinct files`() = runBlocking {
+        checkNotNull(store.open(START, listOf("a"))).close()
+        checkNotNull(store.open(START, listOf("a"))).close()
+
+        val names = sessionFiles().map { it.name }
+        assertEquals(2, names.size)
+        assertNotEquals(names[0], names[1])
+        val summaries = store.list()
+        assertEquals(listOf(START, START), summaries.map { it.startedAt })
+        assertEquals(listOf(1, 1), summaries.map { it.taskCount })
     }
 
     /** 被杀进程会留下半行；那一行跳过就是了，不该毁掉前面几百条 */

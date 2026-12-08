@@ -4,6 +4,7 @@ import com.aliothmoon.maafw.config.ConfigurationResolver
 import com.aliothmoon.maafw.domain.Diagnostic
 import com.aliothmoon.maafw.domain.DiagnosticSeverity
 import com.aliothmoon.maafw.domain.DiagnosticMessages
+import com.aliothmoon.maafw.domain.UnavailableReasons
 import com.aliothmoon.maafw.i18n.UiText
 import com.aliothmoon.maafw.domain.InputFieldDefinition
 import com.aliothmoon.maafw.domain.OptionDefinition
@@ -13,6 +14,7 @@ import com.aliothmoon.maafw.domain.ProjectDefinition
 import com.aliothmoon.maafw.domain.RunConfigurationId
 import com.aliothmoon.maafw.domain.UserConfiguration
 import com.aliothmoon.maafw.domain.validateInputCandidate
+import com.aliothmoon.maafw.telemetry.TelemetrySummary
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +38,9 @@ object RunPlanBuilder {
     /**
      * [clientVersion] / [clientLanguage] 只为拼 agent 的 `PI_*`，默认空表示「不声明」
      * 取值在 app 侧（BuildConfig 与 per-app locale），此处不反查环境，保持纯函数
+     *
+     * [startFromInstanceId]：「从此处运行」只跑这一条及其后的任务，只影响本轮，不改 enabled、不落盘。
+     * 前面的任务不算跳过，不进 [RunPlan.skippedTasks]；起点那条已不在配置里就没有可执行任务
      */
     fun build(
         definition: ProjectDefinition,
@@ -43,11 +48,15 @@ object RunPlanBuilder {
         configurationId: RunConfigurationId? = null,
         clientVersion: String? = null,
         clientLanguage: String? = null,
+        userDataDir: String? = null,
+        startFromInstanceId: String? = null,
     ): RunPlanResult {
         val diagnostics = mutableListOf<Diagnostic>()
 
-        val resource = definition.resources.firstOrNull { it.name == config.activeResourceName }
-            ?: definition.resources.firstOrNull()
+        val controller = definition.controller(config.activeControllerName)
+        val availableResources = definition.resourcesFor(controller)
+        val resource = availableResources.firstOrNull { it.name == config.activeResourceName }
+            ?: availableResources.firstOrNull()
         if (resource == null) {
             diagnostics += runtimeError("environment", DiagnosticMessages.runtimeNoResource())
             return RunPlanResult.Invalid(diagnostics)
@@ -66,6 +75,7 @@ object RunPlanBuilder {
             optionNames = definition.globalOptionNames,
             values = config.globalOptionValues,
             scopeLabel = "global_option",
+            controllerName = controller.name,
             resourceName = resource.name,
             patches = globalPatches,
             diagnostics = globalDiagnostics,
@@ -78,37 +88,62 @@ object RunPlanBuilder {
             optionNames = resource.optionNames,
             values = config.resourceOptionValues[resource.name].orEmpty(),
             scopeLabel = "resource:${resource.name}",
+            controllerName = controller.name,
             resourceName = resource.name,
             patches = resourcePatches,
             diagnostics = resourceDiagnostics,
         )
 
+        val controllerPatches = mutableListOf<JsonObject>()
+        val controllerDiagnostics = mutableListOf<Diagnostic>()
+        compileOptions(
+            definition = definition,
+            optionNames = controller.optionNames,
+            values = config.controllerOptionValues[controller.name].orEmpty(),
+            scopeLabel = "controller:${controller.name}",
+            controllerName = controller.name,
+            resourceName = resource.name,
+            patches = controllerPatches,
+            diagnostics = controllerDiagnostics,
+        )
+
         val runtimeTasks = mutableListOf<RuntimeTask>()
-        for (configured in runConfiguration.tasks) {
+        val skippedTasks = mutableListOf<SkippedTask>()
+        val candidates = if (startFromInstanceId == null) {
+            runConfiguration.tasks
+        } else {
+            runConfiguration.tasks.dropWhile { it.instanceId != startFromInstanceId }
+        }
+        for (configured in candidates) {
+            if (!configured.enabled) continue
+            // 已不在项目里的任务也只跳过不报错：勾选框已锁，拦下整轮用户只能去删
             val task = definition.task(configured.taskName)
             if (task == null) {
-                if (configured.enabled) {
-                    diagnostics += runtimeError(
-                        "task:${configured.taskName}",
-                        DiagnosticMessages.enabledTaskMissingDefinition(configured.taskName),
-                    )
-                }
+                skippedTasks += SkippedTask(
+                    configured.customLabel ?: configured.taskName,
+                    UnavailableReasons.missingDefinition(),
+                )
                 continue
             }
             // Resolver 自动禁用供 UI；此处为运行时兜底
-            val applicable = ConfigurationResolver.checkApplicability(definition, task, resource.name) == null
-            if (!configured.enabled || !applicable) continue
+            val unavailable = ConfigurationResolver.checkApplicability(definition, task, controller, resource.name)
+            if (unavailable != null) {
+                skippedTasks += SkippedTask(configured.customLabel ?: task.label.ifBlank { task.name }, unavailable)
+                continue
+            }
 
             val patches = mutableListOf<JsonObject>()
             if (task.pipelineOverride.isNotEmpty()) patches += task.pipelineOverride
-            // 协议「Option 覆盖顺序」：task 基础 → global → resource →（controller 未建模）→ task option
+            // 协议「Option 覆盖顺序」：task 基础 → global → resource → controller → task option
             patches += globalPatches
             patches += resourcePatches
+            patches += controllerPatches
             compileOptions(
                 definition = definition,
                 optionNames = task.optionNames,
                 values = configured.optionValues,
                 scopeLabel = "task:${task.name}",
+                controllerName = controller.name,
                 resourceName = resource.name,
                 patches = patches,
                 diagnostics = diagnostics,
@@ -118,6 +153,7 @@ object RunPlanBuilder {
                 entry = task.entry,
                 pipelineOverrides = patches,
                 label = task.label.ifBlank { task.name },
+                telemetryOptions = TelemetrySummary.summarize(definition, task.optionNames, configured.optionValues),
             )
         }
 
@@ -126,6 +162,7 @@ object RunPlanBuilder {
         if (runtimeTasks.isNotEmpty()) {
             diagnostics += globalDiagnostics
             diagnostics += resourceDiagnostics
+            diagnostics += controllerDiagnostics
         }
 
         if (diagnostics.any { it.severity == DiagnosticSeverity.Error }) {
@@ -137,7 +174,7 @@ object RunPlanBuilder {
             RunPlan(
                 projectName = definition.name,
                 projectVersion = definition.version,
-                controller = definition.controller,
+                controller = controller,
                 resource = resource,
                 runConfigurationId = runConfiguration.id,
                 tasks = runtimeTasks,
@@ -147,13 +184,15 @@ object RunPlanBuilder {
                 } else {
                     PiAgentEnv.build(
                         projectVersion = definition.version,
-                        controller = definition.controller,
+                        controller = controller,
                         resource = resource,
                         translations = definition.translations,
                         clientVersion = clientVersion,
                         clientLanguage = clientLanguage,
+                        userDataDir = userDataDir,
                     )
                 },
+                skippedTasks = skippedTasks,
             ),
         )
     }
@@ -164,6 +203,7 @@ object RunPlanBuilder {
         optionNames: List<String>,
         values: Map<String, OptionValue>,
         scopeLabel: String,
+        controllerName: String,
         resourceName: String,
         patches: MutableList<JsonObject>,
         diagnostics: MutableList<Diagnostic>,
@@ -174,28 +214,22 @@ object RunPlanBuilder {
             if (!processed.add(name)) return
             val option = definition.options[name]
             if (option == null) {
-                diagnostics += runtimeError(scopeLabel, DiagnosticMessages.missingReference("option", name))
+                // 有意跳过的（如 hotkey）加载时已记 warning，不能让它把整轮判成 Invalid
+                if (name !in definition.skippedOptionNames) {
+                    diagnostics += runtimeError(scopeLabel, DiagnosticMessages.missingReference("option", name))
+                }
                 return
             }
             // 见 OptionApplicability：不满足即整个跳过，且不记诊断
-            if (!option.applicability.matches(definition.controller.name, resourceName)) return
+            if (!option.applicability.matches(controllerName, resourceName)) return
             when (option) {
                 is OptionDefinition.Choice -> {
-                    val value = values[name] as? OptionValue.SingleCase
-                    // 回落与 Resolver 同源，见 OptionDefinition.Choice.effectiveDefaultCase
-                    val selectedName = value?.case ?: option.effectiveDefaultCase
-                    if (selectedName == null) {
-                        diagnostics += runtimeError(
-                            scopeLabel,
-                            DiagnosticMessages.optionUnsetWithoutDefault(name),
-                        )
-                        return
-                    }
-                    val case = option.cases.firstOrNull { it.name == selectedName }
+                    // 存的 case 失效与未设值同样回落，与 Resolver 同源
+                    val case = option.selectedCase(values[name])
                     if (case == null) {
                         diagnostics += runtimeError(
                             scopeLabel,
-                            DiagnosticMessages.selectedCaseMissing(name, selectedName),
+                            DiagnosticMessages.optionUnsetWithoutDefault(name),
                         )
                         return
                     }
@@ -204,13 +238,19 @@ object RunPlanBuilder {
                 }
 
                 is OptionDefinition.Checkbox -> {
-                    val value = values[name] as? OptionValue.MultipleCases
-                    val selected = value?.cases?.toSet() ?: option.defaultCases.toSet()
-                    (selected - option.cases.mapTo(mutableSetOf()) { it.name }).forEach {
+                    val selected = option.selectedCases(values[name]).toSet()
+                    // 协议要求不带着不满足上下限的选择启动；PI 更新后收紧了限制，旧配置也在这里拦
+                    if (!option.acceptsCount(selected.size)) {
                         diagnostics += runtimeError(
                             scopeLabel,
-                            DiagnosticMessages.selectedCaseMissing(name, it),
+                            DiagnosticMessages.checkboxCountOutOfRange(
+                                name,
+                                selected.size,
+                                option.minCount,
+                                option.maxCount,
+                            ),
                         )
+                        return
                     }
                     // patch 按 definition 声明序，不按用户勾选序
                     for (case in option.cases) {
@@ -232,7 +272,7 @@ object RunPlanBuilder {
                                 DiagnosticMessages.invalidInput(
                                     option = name,
                                     input = field.name,
-                                    detail = field.patternMessage ?: raw,
+                                    detail = field.patternMessage ?: field.displayValue(raw),
                                 ),
                             )
                             valid = false
@@ -294,7 +334,7 @@ object RunPlanBuilder {
         val whole = PLACEHOLDER.matchEntire(content)
         if (whole != null) {
             val (field, raw) = fields[whole.groupValues[1]] ?: return JsonPrimitive(content)
-            return typedPrimitive(field.pipelineType, raw, scopeLabel, optionName, diagnostics)
+            return typedPrimitive(field, raw, scopeLabel, optionName, diagnostics)
                 ?: JsonPrimitive(content)
         }
         val replaced = PLACEHOLDER.replace(content) { match ->
@@ -304,17 +344,17 @@ object RunPlanBuilder {
     }
 
     private fun typedPrimitive(
-        type: PipelineType,
+        field: InputFieldDefinition,
         raw: String,
         scopeLabel: String,
         optionName: String,
         diagnostics: MutableList<Diagnostic>,
-    ): JsonPrimitive? = when (type) {
+    ): JsonPrimitive? = when (field.pipelineType) {
         PipelineType.StringType -> JsonPrimitive(raw)
         PipelineType.IntType -> raw.toLongOrNull()?.let { JsonPrimitive(it) } ?: run {
             diagnostics += runtimeError(
                 scopeLabel,
-                DiagnosticMessages.integerConversionFailed(optionName, raw),
+                DiagnosticMessages.integerConversionFailed(optionName, field.displayValue(raw)),
             )
             null
         }
@@ -322,7 +362,7 @@ object RunPlanBuilder {
         PipelineType.BoolType -> raw.toBooleanStrictOrNull()?.let { JsonPrimitive(it) } ?: run {
             diagnostics += runtimeError(
                 scopeLabel,
-                DiagnosticMessages.booleanConversionFailed(optionName, raw),
+                DiagnosticMessages.booleanConversionFailed(optionName, field.displayValue(raw)),
             )
             null
         }

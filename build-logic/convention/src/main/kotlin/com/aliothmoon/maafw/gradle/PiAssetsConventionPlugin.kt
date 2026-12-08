@@ -1,6 +1,7 @@
 package com.aliothmoon.maafw.gradle
 
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
+import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.tasks.PathSensitivity
@@ -11,6 +12,7 @@ import org.gradle.kotlin.dsl.register
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.zip.ZipFile
 
 /**
  * The chain that syncs the external PI project into a single archive; apply after
@@ -57,13 +59,33 @@ class PiAssetsConventionPlugin : Plugin<Project> {
                 doLast {
                     val root = piDir.get().asFile
                     if (profile.stampResourceVersion && root.resolve("interface.json").isFile) {
-                        // 内置资源也需要版本基准，否则旧远端清单会覆盖新 APK 的资源。
-                        // 仅资源重新同步时生成，增量构建复用标记；与发布清单统一使用 UTC。
                         val marker = root.resolve(".resource-version")
                         if (!marker.isFile) {
-                            marker.writeText(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
-                                .withZone(ZoneOffset.UTC).format(Instant.now()) + "\n")
+                            marker.writeText(
+                                DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+                                    .withZone(ZoneOffset.UTC)
+                                    .format(Instant.now()) + "\n",
+                            )
                         }
+                    }
+                }
+            }
+
+            // Not inside packPiArchive: an empty piDir turns that task NO-SOURCE so its actions never
+            // run, and directories left empty by include/exclude would silently vanish under includeEmptyDirs = false
+            val verifyPiAssets = tasks.register("verifyPiAssets") {
+                group = "verification"
+                description = "Fail packaging when a resource directory declared for Android in interface.json is missing from the synced PI tree"
+                dependsOn(syncPiAssets)
+                onlyIf { assetsSourceDir != null }
+                doLast {
+                    val root = piDir.get().asFile
+                    val problems = verifySyncedPiAssets(root)
+                    if (problems.isNotEmpty()) {
+                        throw GradleException(
+                            "the synced PI tree in $root is missing resource directories declared in interface.json (check include/exclude in the profile)\n" +
+                                problems.joinToString("\n") { "  - $it" },
+                        )
                     }
                 }
             }
@@ -71,11 +93,16 @@ class PiAssetsConventionPlugin : Plugin<Project> {
             val packPiArchive = tasks.register<Zip>("packPiArchive") {
                 group = "build"
                 description = "Pack the synced PI tree into assets/pi.zip"
-                dependsOn(syncPiAssets)
+                dependsOn(syncPiAssets, verifyPiAssets)
                 from(piDir)
                 destinationDirectory.set(packedDir)
                 archiveFileName.set("pi.zip")
                 includeEmptyDirs = false
+                doLast {
+                    val archive = archiveFile.get().asFile
+                    val entries = ZipFile(archive).use { it.size() }
+                    logger.lifecycle("PI archive pi.zip  ${archive.length().toSizeText()}  $entries entries")
+                }
             }
 
             tasks.named("preBuild") {
@@ -96,6 +123,7 @@ class PiAssetsConventionPlugin : Plugin<Project> {
                 .configureEach {
                     inputs.files(packedDir.map { it.asFileTree })
                         .withPathSensitivity(PathSensitivity.RELATIVE)
+                    dependsOn(verifyPiAssets)
                 }
         }
     }

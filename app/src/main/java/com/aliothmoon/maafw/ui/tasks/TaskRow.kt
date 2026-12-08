@@ -20,10 +20,9 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DragIndicator
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
@@ -53,10 +52,10 @@ import com.aliothmoon.maafw.i18n.asString
 import com.aliothmoon.maafw.theme.MaaDesignTokens
 import com.aliothmoon.maafw.theme.MaaMotion
 import com.aliothmoon.maafw.theme.MaaTheme
-import com.aliothmoon.maafw.theme.MaaTone
 import com.aliothmoon.maafw.ui.components.MaaCardSurface
+import com.aliothmoon.maafw.ui.components.MaaCheckbox
 import com.aliothmoon.maafw.ui.components.MaaPiIcon
-import com.aliothmoon.maafw.ui.components.MaaToneBadge
+import com.aliothmoon.maafw.ui.components.MaaSkipReason
 import com.aliothmoon.maafw.ui.components.maaCardBorder
 import com.aliothmoon.maafw.ui.components.maaClickable
 
@@ -157,7 +156,8 @@ internal fun TaskRow(
     dragHandleModifier: Modifier = Modifier,
 ) {
     val contentAlpha by animateFloatAsState(
-        targetValue = if (task.enabled) 1f else DisabledTaskAlpha,
+        // 跳过的任务勾没勾都跑不了，不按勾选调淡
+        targetValue = if (task.enabled || task.skipped) 1f else DisabledTaskAlpha,
         animationSpec = MaaMotion.enter(),
         label = "taskContentAlpha",
     )
@@ -178,135 +178,146 @@ internal fun TaskRow(
         modifier = modifier
             .fillMaxWidth()
             .shadow(elevation = dragElevation, shape = MaterialTheme.shapes.medium)
-            .maaClickable(enabled = !reorderMode && task.hasOptions, onClick = onClick),
+            // 没有选项的也能点开：sheet 里还有描述与「从此处运行」
+            .maaClickable(enabled = !reorderMode, shape = MaterialTheme.shapes.medium, onClick = onClick),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                Checkbox(
-                    checked = task.enabled,
-                    onCheckedChange = onToggle,
-                    enabled = !locked && !task.missingDefinition,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = (orderIndex + 1).toString().padStart(2, '0'),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontFeatureSettings = "tnum",
-                    fontSize = 10.sp,
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f * contentAlpha),
-            )
-            Spacer(Modifier.width(6.dp))
-            if (!task.icon.isNullOrBlank()) {
-                MaaPiIcon(
-                    path = task.icon,
-                    size = 18.dp,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .padding(end = 6.dp)
-                        .alpha(contentAlpha),
-                )
-            }
-            Column(
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .alpha(contentAlpha),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                    MaaCheckbox(
+                        checked = task.checkedForDisplay,
+                        onCheckedChange = onToggle,
+                        enabled = !locked && task.toggleable,
+                        skipped = task.skipped,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = task.label,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontWeight = FontWeight.Medium,
-                        fontSize = 14.5.sp,
+                    text = (orderIndex + 1).toString().padStart(2, '0'),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                        fontSize = 10.sp,
                     ),
-                    color = if (task.effectiveEnabled) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f * contentAlpha),
                 )
-                if (!optionSummary.isNullOrBlank() && task.unavailableReason == null) {
-                    Text(
-                        text = optionSummary,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                task.unavailableReason?.let {
-                    MaaToneBadge(
-                        text = it.asString(),
-                        tone = MaaTone(
-                            MaterialTheme.colorScheme.error,
-                            MaterialTheme.colorScheme.errorContainer,
-                        ),
-                        icon = Icons.Outlined.ErrorOutline,
-                    )
-                }
-            }
-            Spacer(Modifier.width(2.dp))
-            if (reorderMode) {
-                CompactActionIcon(
-                    icon = Icons.Outlined.KeyboardArrowUp,
-                    contentDescription = stringResource(R.string.tasks_move_up),
-                    enabled = !locked && canMoveUp,
-                    emphasized = canMoveUp,
-                    onClick = onMoveUp,
-                )
-                CompactActionIcon(
-                    icon = Icons.Outlined.KeyboardArrowDown,
-                    contentDescription = stringResource(R.string.tasks_move_down),
-                    enabled = !locked && canMoveDown,
-                    emphasized = canMoveDown,
-                    onClick = onMoveDown,
-                )
-                CompactActionIcon(
-                    icon = Icons.Outlined.DragIndicator,
-                    contentDescription = stringResource(R.string.tasks_drag_reorder),
-                    enabled = !locked,
-                    emphasized = true,
-                    modifier = dragHandleModifier,
-                )
-            } else {
-                if (task.hasOptions) {
-                    Icon(
-                        imageVector = Icons.Outlined.ChevronRight,
+                Spacer(Modifier.width(6.dp))
+                if (!task.icon.isNullOrBlank()) {
+                    MaaPiIcon(
+                        path = task.icon,
+                        size = 18.dp,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         modifier = Modifier
-                            .size(16.dp)
+                            .padding(end = 6.dp)
                             .alpha(contentAlpha),
                     )
                 }
-                CompactActionIcon(
-                    icon = Icons.Outlined.Edit,
-                    contentDescription = stringResource(R.string.tasks_rename),
-                    enabled = !locked,
-                    onClick = onRename,
-                )
-                CompactActionIcon(
-                    icon = Icons.Outlined.ContentCopy,
-                    contentDescription = stringResource(R.string.tasks_duplicate),
-                    enabled = !locked,
-                    onClick = onDuplicate,
-                )
-                CompactActionIcon(
-                    icon = Icons.Outlined.DeleteOutline,
-                    contentDescription = stringResource(R.string.tasks_remove),
-                    enabled = !locked,
-                    onClick = onRemove,
-                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(contentAlpha),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = task.label,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 14.5.sp,
+                        ),
+                        color = if (task.effectiveEnabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!optionSummary.isNullOrBlank() && task.unavailableReason == null) {
+                        Text(
+                            text = optionSummary,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(2.dp))
+                if (reorderMode) {
+                    CompactActionIcon(
+                        icon = Icons.Outlined.KeyboardArrowUp,
+                        contentDescription = stringResource(R.string.tasks_move_up),
+                        enabled = !locked && canMoveUp,
+                        emphasized = canMoveUp,
+                        onClick = onMoveUp,
+                    )
+                    CompactActionIcon(
+                        icon = Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = stringResource(R.string.tasks_move_down),
+                        enabled = !locked && canMoveDown,
+                        emphasized = canMoveDown,
+                        onClick = onMoveDown,
+                    )
+                    CompactActionIcon(
+                        icon = Icons.Outlined.DragIndicator,
+                        contentDescription = stringResource(R.string.tasks_drag_reorder),
+                        enabled = !locked,
+                        emphasized = true,
+                        modifier = dragHandleModifier,
+                    )
+                } else {
+                    if (task.hasOptions) {
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .size(16.dp)
+                                .alpha(contentAlpha),
+                        )
+                    }
+                    CompactActionIcon(
+                        icon = Icons.Outlined.Edit,
+                        contentDescription = stringResource(R.string.tasks_rename),
+                        enabled = !locked,
+                        onClick = onRename,
+                    )
+                    CompactActionIcon(
+                        icon = Icons.Outlined.ContentCopy,
+                        contentDescription = stringResource(R.string.tasks_duplicate),
+                        enabled = !locked,
+                        onClick = onDuplicate,
+                    )
+                    CompactActionIcon(
+                        icon = Icons.Outlined.DeleteOutline,
+                        contentDescription = stringResource(R.string.tasks_remove),
+                        enabled = !locked,
+                        onClick = onRemove,
+                    )
+                }
+            }
+            task.unavailableReason?.let {
+                Column(
+                    modifier = Modifier.padding(
+                        start = 40.dp,
+                        end = 10.dp,
+                    ),
+                ) {
+                    HorizontalDivider(
+                        thickness = MaaDesignTokens.Separator.thickness,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                    MaaSkipReason(
+                        reason = it.asString(),
+                        modifier = Modifier.padding(top = MaaDesignTokens.Spacing.xs, bottom = MaaDesignTokens.Spacing.sm),
+                    )
+                }
             }
         }
     }

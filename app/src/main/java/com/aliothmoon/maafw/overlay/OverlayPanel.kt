@@ -13,12 +13,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -26,10 +28,10 @@ import androidx.compose.ui.text.font.FontWeight
 import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.i18n.asString
 import com.aliothmoon.maafw.notification.RunProgressSnapshots
-import com.aliothmoon.maafw.runner.RunLogEntry
+import com.aliothmoon.maafw.runner.ExecutionResult
+import com.aliothmoon.maafw.runner.RunLogSnapshot
 import com.aliothmoon.maafw.runner.RunnerPhase
 import com.aliothmoon.maafw.runner.RunnerState
-import com.aliothmoon.maafw.runner.ExecutionResult
 import com.aliothmoon.maafw.runner.isBusy
 import com.aliothmoon.maafw.session.SessionIntent
 import com.aliothmoon.maafw.session.SessionUiState
@@ -37,8 +39,10 @@ import com.aliothmoon.maafw.session.TaskSurface
 import com.aliothmoon.maafw.theme.MaaDesignTokens
 import com.aliothmoon.maafw.theme.MaaTheme
 import com.aliothmoon.maafw.ui.components.maaClickable
-import com.aliothmoon.maafw.ui.tasks.RunLogPanel
 import com.aliothmoon.maafw.ui.i18n.asUiText
+import com.aliothmoon.maafw.ui.tasks.RunLogPanel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -49,18 +53,24 @@ import kotlinx.coroutines.launch
 @Composable
 fun OverlayPanel(
     state: SessionUiState,
-    logEntries: () -> List<RunLogEntry>,
+    logEntries: () -> RunLogSnapshot,
     isLocked: Boolean,
     onIntent: (SessionIntent) -> Unit,
     onBackToApp: () -> Unit,
     onExportLog: () -> Unit,
     onLockToggle: (Boolean) -> Unit,
     onHide: () -> Unit,
+    /** 每来一次就翻到日志页：从悬浮窗手动启动被受理时 */
+    showLogRequests: Flow<Unit> = emptyFlow(),
     statusText: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val pagerState = rememberPagerState(initialPage = 0) { OverlayPanelTab.entries.size }
     val scope = rememberCoroutineScope()
+    val logPageState = rememberSaveableStateHolder()
+    LaunchedEffect(showLogRequests) {
+        showLogRequests.collect { pagerState.animateScrollToPage(OverlayPanelTab.LOG.ordinal) }
+    }
     val phase = state.runner.phase
 
     Surface(
@@ -98,11 +108,18 @@ fun OverlayPanel(
                         onIntent = onIntent,
                     )
 
-                    OverlayPanelTab.LOG -> RunLogPanel(
-                        entries = logEntries,
-                        onExport = onExportLog,
-                        onClear = { onIntent(SessionIntent.ClearRunLog) },
-                    )
+                    // 预组合的相邻页也会随每条日志重排：不在这一页、也不在往这一页翻时不组合，进场回底。
+                    // 页还在而内容被 if 撤掉时 rememberSaveable 不会存，筛选与折叠得靠外面这个 holder 接上
+                    OverlayPanelTab.LOG -> if (page == pagerState.currentPage || page == pagerState.targetPage) {
+                        logPageState.SaveableStateProvider(LOG_PAGE_STATE_KEY) {
+                            RunLogPanel(
+                                entries = logEntries,
+                                running = phase.isBusy,
+                                onExport = onExportLog,
+                                onClear = { onIntent(SessionIntent.ClearRunLog) },
+                            )
+                        }
+                    }
                 }
             }
             Row(
@@ -261,3 +278,5 @@ private fun PanelHeader(
         )
     }
 }
+
+private const val LOG_PAGE_STATE_KEY = "run-log"

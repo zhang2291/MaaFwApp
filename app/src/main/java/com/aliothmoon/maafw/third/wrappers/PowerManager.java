@@ -8,22 +8,54 @@ import com.aliothmoon.maafw.constant.AndroidVersions;
 import com.aliothmoon.maafw.third.FakeContext;
 import com.aliothmoon.maafw.third.Ln;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
 public final class PowerManager {
+    private static final int USER_ACTIVITY_EVENT_OTHER = 0;
+    private static final int WAKE_REASON_APPLICATION = 2;
+    private static final int GO_TO_SLEEP_REASON_APPLICATION = 2;
     private final IInterface manager;
     private Method isScreenOnMethod;
     private Method userActivityMethod;
+    private Method wakeUpMethod;
+    private int wakeUpMethodVersion = -1;
+    private Method wakeUpWithDisplayIdMethod;
+    private Method goToSleepMethod;
+    private int goToSleepMethodVersion = -1;
 
-    private static final int USER_ACTIVITY_EVENT_OTHER = 0;
+    // ───────────────── wakeUp ─────────────────
+    // 比注入 KEYCODE_WAKEUP 可靠：不经过 PhoneWindowManager 的按键策略
+
+    PowerManager(IInterface manager) {
+        this.manager = manager;
+    }
 
     static PowerManager create() {
         IInterface manager = ServiceManager.getService("power", "android.os.IPowerManager");
         return new PowerManager(manager);
     }
 
-    private PowerManager(IInterface manager) {
-        this.manager = manager;
+    /**
+     * Binder 已发出后读回包时 AppOps 会走 DeviceConfig → Settings → ContentResolver
+     * FakeContext 的 acquireProvider 若被 R8 删掉会 AbstractMethodError，不代表系统没执行
+     */
+    static boolean isClientSideProviderError(Throwable cause) {
+        for (Throwable t = cause; t != null; t = t.getCause()) {
+            if (t instanceof AbstractMethodError) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean handlePowerInvokeError(String name, InvocationTargetException e) {
+        if (isClientSideProviderError(e.getCause())) {
+            Ln.w(name + "() likely applied; client ContentResolver/AppOps failed: " + e.getCause());
+            return true;
+        }
+        Ln.e("Could not invoke " + name, e);
+        return false;
     }
 
     private Method getIsScreenOnMethod() throws NoSuchMethodException {
@@ -38,6 +70,11 @@ public final class PowerManager {
     }
 
     public boolean isScreenOn(int displayId) {
+        return Boolean.TRUE.equals(isScreenOnOrNull(displayId));
+    }
+
+    /** 反射失败返回 null，与灭屏区分开 */
+    public Boolean isScreenOnOrNull(int displayId) {
 
         try {
             Method method = getIsScreenOnMethod();
@@ -47,9 +84,11 @@ public final class PowerManager {
             return (boolean) method.invoke(manager);
         } catch (ReflectiveOperationException e) {
             Ln.e("Could not invoke method", e);
-            return false;
+            return null;
         }
     }
+
+    // ───────────────── goToSleep ─────────────────
 
     private Method getUserActivityMethod() throws NoSuchMethodException {
         if (userActivityMethod == null) {
@@ -78,14 +117,6 @@ public final class PowerManager {
         }
     }
 
-    // ───────────────── wakeUp ─────────────────
-    // 比注入 KEYCODE_WAKEUP 可靠：不经过 PhoneWindowManager 的按键策略
-
-    private static final int WAKE_REASON_APPLICATION = 2;
-
-    private Method wakeUpMethod;
-    private int wakeUpMethodVersion = -1;
-
     private Method getWakeUpMethod() throws NoSuchMethodException {
         if (wakeUpMethod == null) {
             Class<?> cls = manager.getClass();
@@ -108,7 +139,9 @@ public final class PowerManager {
         return wakeUpMethod;
     }
 
-    /** 反射命中的 wakeUp 重载，-1 表示未找到。 */
+    /**
+     * 反射命中的 wakeUp 重载，-1 表示未找到。
+     */
     public int resolveWakeUpVariant() {
         try {
             getWakeUpMethod();
@@ -118,7 +151,9 @@ public final class PowerManager {
         return wakeUpMethodVersion;
     }
 
-    /** @return 反射调用是否成功；不代表屏幕已亮，需另行轮询 isScreenOn */
+    /**
+     * @return 反射调用是否发出；客户端 AppOps/Settings 读失败仍视为已发出，需轮询 isScreenOn
+     */
     public boolean wakeUp() {
         try {
             Method method = getWakeUpMethod();
@@ -134,18 +169,31 @@ public final class PowerManager {
                     method.invoke(manager, time);
                     return true;
             }
+        } catch (InvocationTargetException e) {
+            return handlePowerInvokeError("wakeUp", e);
         } catch (ReflectiveOperationException e) {
             Ln.e("Could not invoke wakeUp", e);
             return false;
         }
     }
 
-    // ───────────────── goToSleep ─────────────────
-
-    private static final int GO_TO_SLEEP_REASON_APPLICATION = 2;
-
-    private Method goToSleepMethod;
-    private int goToSleepMethodVersion = -1;
+    /** API 36+：只唤醒 displayId 所在的电源组 */
+    public boolean wakeUp(int displayId) {
+        try {
+            if (wakeUpWithDisplayIdMethod == null) {
+                wakeUpWithDisplayIdMethod = manager.getClass().getMethod("wakeUpWithDisplayId",
+                        long.class, int.class, String.class, String.class, int.class);
+            }
+            wakeUpWithDisplayIdMethod.invoke(manager, SystemClock.uptimeMillis(), WAKE_REASON_APPLICATION,
+                    "maafw:wake", FakeContext.PACKAGE_NAME, displayId);
+            return true;
+        } catch (InvocationTargetException e) {
+            return handlePowerInvokeError("wakeUpWithDisplayId", e);
+        } catch (ReflectiveOperationException e) {
+            Ln.e("Could not invoke wakeUpWithDisplayId", e);
+            return false;
+        }
+    }
 
     private Method getGoToSleepMethod() throws NoSuchMethodException {
         if (goToSleepMethod == null) {
@@ -163,7 +211,9 @@ public final class PowerManager {
         return goToSleepMethod;
     }
 
-    /** @return 反射调用是否成功；不代表已息屏/上锁 */
+    /**
+     * @return 反射调用是否发出；客户端 AppOps/Settings 读失败仍视为已发出，需轮询 isScreenOn
+     */
     public boolean goToSleep() {
         try {
             Method method = getGoToSleepMethod();
@@ -174,6 +224,8 @@ public final class PowerManager {
                 method.invoke(manager, time);
             }
             return true;
+        } catch (InvocationTargetException e) {
+            return handlePowerInvokeError("goToSleep", e);
         } catch (ReflectiveOperationException e) {
             Ln.e("Could not invoke goToSleep", e);
             return false;

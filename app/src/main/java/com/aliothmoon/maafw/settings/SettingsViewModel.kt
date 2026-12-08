@@ -1,6 +1,5 @@
 package com.aliothmoon.maafw.settings
 
-import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aliothmoon.maafw.BuildConfig
@@ -17,8 +16,10 @@ import com.aliothmoon.maafw.update.ResourceUpdateCheckResult
 import com.aliothmoon.maafw.update.ResourceUpdateInstallResult
 import com.aliothmoon.maafw.update.ResourceUpdateManifest
 import com.aliothmoon.maafw.update.ResourceUpdateService
-import com.aliothmoon.maafw.update.UpdateChannel
+import com.aliothmoon.maafw.update.TransferRateMeter
 import com.aliothmoon.maafw.update.UpdateCheckFailure
+import com.aliothmoon.maafw.update.CdkVerification
+import com.aliothmoon.maafw.update.CdkVerifyRequest
 import com.aliothmoon.maafw.update.UpdateCheckRequest
 import com.aliothmoon.maafw.update.UpdateCheckResult
 import com.aliothmoon.maafw.update.UpdateDownloadResult
@@ -29,6 +30,8 @@ import com.aliothmoon.maafw.update.UpdateSource
 import com.aliothmoon.maafw.update.message
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,9 +41,12 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -62,44 +68,42 @@ class SettingsViewModel(
     private val apkInstaller: SystemApkInstaller,
     private val resourceUpdateService: ResourceUpdateService? = null,
     private val currentVersion: String = BuildConfig.VERSION_NAME,
-    supportedAbis: List<String> = Build.SUPPORTED_ABIS.orEmpty().toList(),
+    /** 按安装包自己的 ABI 更新，不按设备：装 universal 的不会被换成单 ABI 包 */
+    private val abi: AndroidAbi = AndroidAbi.fromPackageAbi(BuildConfig.MAFW_PACKAGE_ABI),
+    private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : ViewModel() {
-
-    private val abi = supportedAbis.firstNotNullOfOrNull(::androidAbi) ?: AndroidAbi.ANY
 
     /** App APK releases and PI resource releases are separate repositories. */
     private fun appUpdateRepository(metadata: ProjectMetadata?): String? =
         BuildConfig.APP_UPDATE_GITHUB_REPOSITORY.trim().takeIf(String::isNotEmpty)
             ?: metadata?.githubRepository
+
     private val updateOperation = MutableStateFlow(UpdatePanelState())
     private val resourceOperation = MutableStateFlow(
         ResourceUpdatePanelState(currentVersion = resourceUpdateService?.currentVersion()),
     )
     private var resourceManifest: ResourceUpdateManifest? = null
 
+    private val effectChannel = Channel<SettingsEffect>(Channel.BUFFERED)
+    val effects: Flow<SettingsEffect> = effectChannel.receiveAsFlow()
+
     /** 只在 CAS 抢到 downloading 位后登记，取消不会误伤没抢到位的空跑协程 */
     private var downloadJob: Job? = null
     private var resourceDownloadJob: Job? = null
 
+    private var cdkJob: Job? = null
+
+    /** 本进程里最近一次验成有效的 CDK 与结果 */
+    private var verifiedCdk: Pair<String, CdkVerification.Valid>? = null
+
     init {
         viewModelScope.launch { startupUpdateCheck() }
-        // 对齐 MaaMeow：填写 CDK 时静默触发一次检查，结果丢弃、不弹任何窗
+        // 填完 CDK 停一会儿就验一次；进设置页那次由界面发 VerifyCdk
         viewModelScope.launch {
             appSettings.loaded.first { it }
-            appSettings.mirrorchyanCdk.drop(1).filter(String::isNotBlank)
-                .debounce(CDK_CHECK_DEBOUNCE_MS.milliseconds).collect {
-                    val metadata = projectMetadata()
-                    updateService.check(
-                        UpdateCheckRequest(
-                            source = appSettings.updateSource.value,
-                            currentVersion = currentVersion,
-                            channel = appSettings.updateChannel.value,
-                            abi = abi,
-                            mirrorchyanRid = mirrorchyanRid(metadata),
-                            githubRepository = appUpdateRepository(metadata),
-                        ),
-                    )
-                }
+            // 先防抖再滤空：反过来时输完 1 秒内清空，空串被滤掉，防抖照样吐出清空前那份去验
+            appSettings.mirrorchyanCdk.drop(1).debounce(CDK_CHECK_DEBOUNCE_MS.milliseconds)
+                .filter(String::isNotBlank).collect(::verifyCdk)
         }
     }
 
@@ -127,13 +131,19 @@ class SettingsViewModel(
             operation.copy(repository = (project as? ProjectState.Ready)?.definition?.metadata?.githubRepository)
         },
         appSettings.pipOnHome,
-    ) { remote, update, resourceUpdate, pipOnHome ->
+        appSettings.runDurationLimitEnabled,
+    ) { remote, update, resourceUpdate, pipOnHome, durationLimitEnabled ->
         SettingsUiState(
             remoteAccess = remote,
             update = update,
             resourceUpdate = resourceUpdate,
             pipOnHome = pipOnHome,
+            runDurationLimitEnabled = durationLimitEnabled,
         )
+    }.combine(appSettings.runDurationLimitMinutes) { base, durationLimitMinutes ->
+        base.copy(runDurationLimitMinutes = durationLimitMinutes)
+    }.combine(appSettings.uiScale) { base, uiScale ->
+        base.copy(uiScale = uiScale)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -159,7 +169,21 @@ class SettingsViewModel(
 
             is SettingsIntent.SetMirrorchyanCdk -> viewModelScope.launch {
                 if (updateSettingsLocked()) return@launch
+                // 只多敲了首尾空白：落盘值不变、不会重验，清了状态就再也回不来
+                if (intent.cdk.trim() == appSettings.mirrorchyanCdk.value) return@launch
+                // 旧 CDK 的结果别挂在新输入旁边
+                cdkJob?.cancel()
+                updateOperation.update { it.copy(cdkStatus = CdkStatus.None) }
                 appSettings.setMirrorchyanCdk(intent.cdk)
+            }
+
+            // 首页首帧就会发：设置可能还没读盘，rid 来自 PI 时 PI 也可能还在载，这时验就是空跑一趟
+            SettingsIntent.VerifyCdk -> viewModelScope.launch {
+                appSettings.loaded.first { it }
+                if (BuildConfig.MAFW_MIRRORCHYAN_RID.isBlank()) {
+                    projectRepository.state.first { it !is ProjectState.Loading }
+                }
+                appSettings.mirrorchyanCdk.value.takeIf(String::isNotBlank)?.let(::verifyCdk)
             }
 
             is SettingsIntent.SetAutoCheckUpdate -> viewModelScope.launch {
@@ -176,6 +200,18 @@ class SettingsViewModel(
                 appSettings.setPipOnHome(intent.enabled)
             }
 
+            is SettingsIntent.SetRunDurationLimitEnabled -> viewModelScope.launch {
+                appSettings.setRunDurationLimitEnabled(intent.enabled)
+            }
+
+            is SettingsIntent.SetRunDurationLimitMinutes -> viewModelScope.launch {
+                appSettings.setRunDurationLimitMinutes(intent.minutes)
+            }
+
+            is SettingsIntent.SetUiScale -> viewModelScope.launch {
+                appSettings.setUiScale(intent.scale)
+            }
+
             SettingsIntent.CheckUpdate -> viewModelScope.launch { checkUpdate() }
             SettingsIntent.CheckResourceUpdate -> viewModelScope.launch { checkResourceUpdate() }
             SettingsIntent.DownloadUpdate -> viewModelScope.launch { downloadUpdate() }
@@ -189,8 +225,10 @@ class SettingsViewModel(
 
     /**
      * 启动自检：等设置读盘与 PI 就绪后查一次；VM 存活期内只跑这一回。
-     * 不写 checkResult（首页不出现结果行）；失败照弹错误窗，发现新版本按自动下载开关走
-     * 静默下载或弹「发现新版本」dialog
+     * 不写 checkResult（首页不出现结果行）；已是最新弹 Toast（与手动检查同一句），失败照弹错误窗，
+     * 发现新版本按自动下载开关走静默下载或弹「发现新版本」dialog
+     *
+     * 例外是「更新源缺少配置」：PI 不配更新源是合法选择，用户改不了，每次启动都弹只是噪音；手动检查照常报
      */
     private suspend fun startupUpdateCheck() {
         appSettings.loaded.first { it }
@@ -201,9 +239,9 @@ class SettingsViewModel(
         updateOperation.update { it.copy(checking = true) }
         val result = updateService.check(
             UpdateCheckRequest(
-                source = UpdateSource.GITHUB,
+                source = appSettings.updateSource.value,
                 currentVersion = currentVersion,
-                channel = UpdateChannel.STABLE,
+                channel = appSettings.updateChannel.value,
                 abi = abi,
                 mirrorchyanRid = mirrorchyanRid(metadata),
                 githubRepository = appUpdateRepository(metadata),
@@ -211,10 +249,17 @@ class SettingsViewModel(
         )
         val available = result as? UpdateCheckResult.UpdateAvailable
         if (available == null) {
-            Timber.tag("UpdateCheck")
-                .w("startup check found no update: %s", result::class.simpleName)
+            Timber.tag("UpdateCheck").w("startup check found no update: %s", result)
+            val unconfigured = result is UpdateCheckResult.SourceFailed &&
+                result.reason == UpdateCheckFailure.MISSING_CONFIGURATION
             updateOperation.update {
-                it.copy(checking = false, errorPrompt = result.message()?.let(UpdateErrorPrompt::check))
+                it.copy(
+                    checking = false,
+                    errorPrompt = result.message()?.takeUnless { unconfigured }?.let(UpdateErrorPrompt::check),
+                )
+            }
+            if (result is UpdateCheckResult.UpToDate) {
+                effectChannel.trySend(SettingsEffect.ShowMessage(uiTextOf(R.string.settings_update_up_to_date)))
             }
             return
         }
@@ -235,9 +280,9 @@ class SettingsViewModel(
         // checker 内部已把非取消异常吞成 SourceFailed，这里不需要再兜一层
         val result = updateService.check(
             UpdateCheckRequest(
-                source = UpdateSource.GITHUB,
+                source = appSettings.updateSource.value,
                 currentVersion = currentVersion,
-                channel = UpdateChannel.STABLE,
+                channel = appSettings.updateChannel.value,
                 abi = abi,
                 mirrorchyanRid = mirrorchyanRid(metadata),
                 githubRepository = appUpdateRepository(metadata),
@@ -252,7 +297,28 @@ class SettingsViewModel(
                 updatePrompt = result as? UpdateCheckResult.UpdateAvailable,
             )
         }
+        if (result is UpdateCheckResult.UpToDate) {
+            effectChannel.trySend(SettingsEffect.ShowMessage(uiTextOf(R.string.settings_update_up_to_date)))
+        }
     }
+
+    /** CAS 占 downloading 位；连点与启动自检/手动并发抢不到位就静默放弃 */
+    private fun claimDownload(): UpdateCheckResult.UpdateAvailable? {
+        val current = updateOperation.value
+        val requested = current.availableUpdate ?: return null
+        if (current.checking || current.downloading || resourceOperation.value.downloading) return null
+        val claimed = current.copy(
+            downloading = true,
+            downloadedBytes = -1L,
+            totalBytes = -1L,
+            bytesPerSecond = -1L,
+            errorMessage = null,
+        )
+        return if (updateOperation.compareAndSet(current, claimed)) requested else null
+    }
+
+    private fun updateSettingsLocked(): Boolean =
+        updateOperation.value.downloading || resourceOperation.value.downloading
 
     private suspend fun checkResourceUpdate() {
         val service = resourceUpdateService ?: return
@@ -284,17 +350,14 @@ class SettingsViewModel(
                         checking = false,
                         currentVersion = result.currentVersion,
                         latestVersion = result.manifest.version,
-                        statusMessage = uiTextOf(R.string.settings_resource_update_up_to_date),
+                        statusMessage = uiTextOf(R.string.settings_update_up_to_date),
                         errorMessage = null,
                     )
                 }
             }
 
-            is ResourceUpdateCheckResult.Failed -> {
-                resourceManifest = null
-                resourceOperation.update {
-                    it.copy(checking = false, statusMessage = null, errorMessage = result.message)
-                }
+            is ResourceUpdateCheckResult.Failed -> resourceOperation.update {
+                it.copy(checking = false, errorMessage = result.message)
             }
         }
     }
@@ -347,40 +410,49 @@ class SettingsViewModel(
         }
     }
 
-    /** CAS 占 downloading 位；连点与启动自检/手动并发抢不到位就静默放弃 */
-    private fun claimDownload(): UpdateCheckResult.UpdateAvailable? {
-        val current = updateOperation.value
-        val requested = current.availableUpdate ?: return null
-        if (current.checking || current.downloading || resourceOperation.value.downloading) return null
-        val claimed = current.copy(
-            downloading = true,
-            downloadedBytes = -1L,
-            totalBytes = -1L,
-            errorMessage = null,
-        )
-        return if (updateOperation.compareAndSet(current, claimed)) requested else null
+    /** 定时看一眼已下载字节数：网络卡住时下载器不回调，靠这里速度才会掉下来 */
+    private suspend fun sampleDownloadSpeed() {
+        // 头一次进度回来之前没东西可量
+        updateOperation.first { it.downloadedBytes >= 0 }
+        val meter = TransferRateMeter()
+        while (true) {
+            val rate = meter.sample(clockMillis(), updateOperation.value.downloadedBytes)
+            updateOperation.update { it.copy(bytesPerSecond = rate) }
+            delay(SPEED_SAMPLE_INTERVAL_MS)
+        }
     }
-
-    private fun updateSettingsLocked(): Boolean =
-        updateOperation.value.downloading || resourceOperation.value.downloading
 
     private suspend fun downloadUpdate() {
         // 二次触发（连点、启动自检与手动并发）不上错，CAS 抢不到位就静默快速返回
         claimDownload() ?: return
         downloadJob = coroutineContext.job
 
-        val source = UpdateSource.GITHUB
-        val cdk = ""
+        val source = appSettings.updateSource.value
+        val cdk = appSettings.mirrorchyanCdk.value
+        // Mirror酱 无 CDK 必然解析失败；发请求前就地拦下，
+        // 免得用户对着一个网络错误猜原因（MirrorChyanUpdateClient.resolve 有同款类型化校验兜其它调用方）
+        if (source == UpdateSource.MIRRORCHYAN && cdk.isBlank()) {
+            updateOperation.update {
+                it.copy(
+                    downloading = false,
+                    updatePrompt = null,
+                    errorPrompt = UpdateErrorPrompt.download(UpdateCheckFailure.CDK_REQUIRED.message),
+                )
+            }
+            return
+        }
 
         updateOperation.update { it.copy(updatePrompt = null) }
 
         try {
             val metadata = projectMetadata()
 
+            // 按所选更新源现场解析下载端点，CDK 只在这一步带上；
+            // CDK 业务错误（7xxx）也只会在这里暴露，与检查错误同走弹窗
             val update = when (val resolved = updateService.resolve(
                 UpdateResolveRequest(
                     source = source,
-                    channel = UpdateChannel.STABLE,
+                    channel = appSettings.updateChannel.value,
                     abi = abi,
                     currentVersion = currentVersion,
                     mirrorchyanRid = mirrorchyanRid(metadata),
@@ -399,14 +471,21 @@ class SettingsViewModel(
                 }
             }
 
-            val result = updateDownloader.download(
-                update = update,
-                onProgress = { downloaded, total ->
-                    updateOperation.update {
-                        it.copy(downloadedBytes = downloaded, totalBytes = total)
-                    }
-                },
-            )
+            val result = coroutineScope {
+                val speedSampler = launch { sampleDownloadSpeed() }
+                try {
+                    updateDownloader.download(
+                        update = update,
+                        onProgress = { downloaded, total ->
+                            updateOperation.update {
+                                it.copy(downloadedBytes = downloaded, totalBytes = total)
+                            }
+                        },
+                    )
+                } finally {
+                    speedSampler.cancel()
+                }
+            }
             when (result) {
                 is UpdateDownloadResult.Downloaded -> install(result)
                 is UpdateDownloadResult.Failed -> updateOperation.update {
@@ -437,6 +516,42 @@ class SettingsViewModel(
         }
     }
 
+    /**
+     * 验一次 [cdk]；迟到的旧 CDK 结果丢掉，已验过有效的不因一次网络失败降级
+     */
+    private fun verifyCdk(cdk: String) {
+        cdkJob?.cancel()
+        // 这个包没配 Mirror酱 rid：验不了，不能说成「请检查网络」
+        val rid = mirrorchyanRid(projectMetadata()) ?: run {
+            updateOperation.update { it.copy(cdkStatus = CdkStatus.None) }
+            return
+        }
+        updateOperation.update { it.copy(cdkStatus = CdkStatus.Checking) }
+        cdkJob = viewModelScope.launch {
+            val result = updateService.verifyCdk(
+                CdkVerifyRequest(
+                    cdk = cdk,
+                    currentVersion = currentVersion,
+                    abi = abi,
+                    channel = appSettings.updateChannel.value,
+                    mirrorchyanRid = rid,
+                ),
+            )
+            if (appSettings.mirrorchyanCdk.value != cdk) {
+                // 改 CDK 时先清状态再异步落盘：防抖赶在落盘前吐出旧值的话，这一轮是在清状态之后才置的「正在验证」，
+                // 不复位就一直挂着。更新一轮的验证会先取消这一轮，走到这里的不会盖掉别人的 Checking
+                updateOperation.update { if (it.cdkStatus is CdkStatus.Checking) it.copy(cdkStatus = CdkStatus.None) else it }
+                return@launch
+            }
+            val shown = when (result) {
+                is CdkVerification.Valid -> result.also { verifiedCdk = cdk to it }
+                is CdkVerification.Rejected -> result.also { verifiedCdk = null }
+                CdkVerification.Unverified -> verifiedCdk?.takeIf { it.first == cdk }?.second ?: result
+            }
+            updateOperation.update { it.copy(cdkStatus = CdkStatus.Done(shown)) }
+        }
+    }
+
     /** profile 钉的压过 PI 声明的：出包方知道自己发到哪个项目，PI 作者不一定知道 */
     private fun mirrorchyanRid(metadata: ProjectMetadata?): String? =
         BuildConfig.MAFW_MIRRORCHYAN_RID.takeIf(String::isNotBlank) ?: metadata?.mirrorchyanRid
@@ -444,15 +559,8 @@ class SettingsViewModel(
     private fun projectMetadata(): ProjectMetadata? =
         (projectRepository.state.value as? ProjectState.Ready)?.definition?.metadata
 
-    private fun androidAbi(raw: String): AndroidAbi? = when (raw) {
-        "arm64-v8a", "aarch64" -> AndroidAbi.ARM64
-        "x86_64", "x64" -> AndroidAbi.X86_64
-        "armeabi-v7a", "armeabi" -> AndroidAbi.ARM
-        "x86", "i386" -> AndroidAbi.X86
-        else -> null
-    }
-
     private companion object {
         const val CDK_CHECK_DEBOUNCE_MS = 1_000L
+        const val SPEED_SAMPLE_INTERVAL_MS = 500L
     }
 }

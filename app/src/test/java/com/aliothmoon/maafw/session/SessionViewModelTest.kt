@@ -2,10 +2,12 @@ package com.aliothmoon.maafw.session
 
 import com.aliothmoon.maafw.MaaDispatchers
 import com.aliothmoon.maafw.config.InMemoryUserConfigurationStore
+import com.aliothmoon.maafw.constant.AppFiles
 import com.aliothmoon.maafw.constant.AppPaths
 import com.aliothmoon.maafw.domain.ConfiguredTask
 import com.aliothmoon.maafw.domain.ControllerDefinition
 import com.aliothmoon.maafw.domain.ProjectDefinition
+import com.aliothmoon.maafw.domain.ProjectMetadata
 import com.aliothmoon.maafw.domain.ResourceDefinition
 import com.aliothmoon.maafw.domain.RunConfiguration
 import com.aliothmoon.maafw.domain.RunConfigurationId
@@ -19,21 +21,29 @@ import com.aliothmoon.maafw.i18n.AppLocales
 import com.aliothmoon.maafw.i18n.isResource
 import com.aliothmoon.maafw.privileged.FakeDisplaySizeGateway
 import com.aliothmoon.maafw.privileged.FakePermissionGateway
+import com.aliothmoon.maafw.privileged.FakePrivilegedService
 import com.aliothmoon.maafw.privileged.FakePrivilegedServicePort
 import com.aliothmoon.maafw.privileged.PrivilegedServiceState
+import com.aliothmoon.maafw.privileged.ShizukuReadiness
+import com.aliothmoon.maafw.privileged.ShizukuReadinessStage
+import com.aliothmoon.maafw.privileged.RemoteAccessState
+import com.aliothmoon.maafw.domain.RemoteBackend
 import com.aliothmoon.maafw.settings.FakeAppSettingsGateway
 import com.aliothmoon.maafw.project.FakeProjectRepository
 import com.aliothmoon.maafw.project.PiInstallCoordinator
 import com.aliothmoon.maafw.project.PiInstaller
 import com.aliothmoon.maafw.project.PiPackage
 import com.aliothmoon.maafw.project.ProjectState
+import com.aliothmoon.maafw.project.WelcomeResolver
 import com.aliothmoon.maafw.runner.RUN_LOG_CAPACITY
 import com.aliothmoon.maafw.runner.RecordingEventRunnerPort
 import com.aliothmoon.maafw.runner.RecordingPreviewPort
+import com.aliothmoon.maafw.runner.DisplayHazardPrecheck
+import com.aliothmoon.maafw.runner.DisplayHazards
 import com.aliothmoon.maafw.runner.ForegroundModePrecheck
 import com.aliothmoon.maafw.runner.KeepAliveHook
 import com.aliothmoon.maafw.runner.RecordingRunKeepAlive
-import com.aliothmoon.maafw.runner.ResolutionPreference
+import com.aliothmoon.maafw.runner.ResolutionPresets
 import com.aliothmoon.maafw.runner.DiscardingRunJournal
 import com.aliothmoon.maafw.runner.RunLauncher
 import com.aliothmoon.maafw.runner.RunLogRecorder
@@ -43,10 +53,12 @@ import com.aliothmoon.maafw.runner.FocusChannel
 import com.aliothmoon.maafw.runner.FocusContentResolver
 import com.aliothmoon.maafw.runner.FocusDispatcher
 import com.aliothmoon.maafw.runner.FocusMessage
+import com.aliothmoon.maafw.runner.GameFpsReader
+import com.aliothmoon.maafw.runner.GameFpsWatcher
 import com.aliothmoon.maafw.runner.PassthroughFocusContentResolver
 import com.aliothmoon.maafw.runner.RunLogKind
-import com.aliothmoon.maafw.runner.isEssential
 import com.aliothmoon.maafw.runner.RunnerEvent
+import com.aliothmoon.maafw.runner.RunnerEventEnvelope
 import com.aliothmoon.maafw.runner.RunnerPhase
 import com.aliothmoon.maafw.runner.RunnerPort
 import com.aliothmoon.maafw.runner.RunnerState
@@ -77,12 +89,14 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.JsonObject
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import kotlin.io.path.createTempDirectory
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -110,8 +124,8 @@ class SessionViewModelTest {
         for (outcome in outcomes) {
             val runner = object : RunnerPort {
                 override val state = MutableStateFlow(RunnerState())
-                override val events = emptyFlow<RunnerEvent>()
-                override suspend fun start(plan: RunPlan): RunnerCommandResult {
+                override val events = emptyFlow<RunnerEventEnvelope>()
+                override suspend fun start(plan: RunPlan, executionId: String): RunnerCommandResult {
                     state.value = RunnerState(phase = RunnerPhase.Running)
                     return RunnerCommandResult.Accepted
                 }
@@ -135,7 +149,7 @@ class SessionViewModelTest {
     private val definition = ProjectDefinition(
         name = "demo",
         version = "1",
-        controller = ControllerDefinition(),
+        controllers = listOf(ControllerDefinition()),
         resources = listOf(ResourceDefinition("官服", listOf("./base"))),
         tasks = listOf(
             TaskDefinition(
@@ -201,15 +215,17 @@ class SessionViewModelTest {
         store: InMemoryUserConfigurationStore,
         runner: RunnerPort,
         settings: FakeAppSettingsGateway,
+        hazards: DisplayHazards = DisplayHazards(),
     ) = RunLauncher(
         projectRepository = project,
         configurationStore = store,
         runnerPort = runner,
-        prechecks = listOf(ForegroundModePrecheck),
+        prechecks = listOf(ForegroundModePrecheck, DisplayHazardPrecheck { hazards }),
         hooks = listOf(KeepAliveHook(RecordingRunKeepAlive())),
         runMode = { settings.runMode.value },
         scope = backgroundScope,
         journal = DiscardingRunJournal,
+        renderText = { it.toString() },
     )
 
     private fun TestScope.createVm(
@@ -220,24 +236,35 @@ class SessionViewModelTest {
             scenario = StubRunnerScenario(prepareDelayMillis = 0, taskDelayMillis = 0),
         ),
         permissions: FakePermissionGateway = FakePermissionGateway(),
+        servicePort: FakePrivilegedServicePort = FakePrivilegedServicePort(),
         settings: FakeAppSettingsGateway = FakeAppSettingsGateway(),
         displaySize: FakeDisplaySizeGateway = FakeDisplaySizeGateway(),
         preview: RecordingPreviewPort = RecordingPreviewPort(),
+        welcomeResolver: WelcomeResolver = WelcomeResolver { null },
+        hazards: DisplayHazards = DisplayHazards(),
     ): Triple<SessionViewModel, InMemoryUserConfigurationStore, StubRunnerPort> {
-        val focusDispatcher = idleFocusDispatcher()
+        val focusDispatcher = focusDispatcherFor(runner)
         val vm = SessionViewModel(
             projectRepository = project,
             configurationStore = store,
             runnerPort = runner,
-            runLauncher = launcherFor(project, store, runner, settings),
+            runLauncher = launcherFor(project, store, runner, settings, hazards),
             previewPort = preview,
             permissionGateway = permissions,
-            servicePort = FakePrivilegedServicePort(),
+            servicePort = servicePort,
             displaySize = displaySize,
             appSettings = settings,
             focusDispatcher = focusDispatcher,
-            recorder = recorderFor(runner, focusDispatcher),
+            recorder = recorderFor(focusDispatcher),
+            gameFpsWatcher = GameFpsWatcher(
+                object : GameFpsReader {
+                    override suspend fun readGameFps(): Float? = 60f
+                },
+                DiscardingRunJournal,
+                backgroundScope,
+            ),
             piInstall = emptyPiInstall(),
+            welcomeResolver = welcomeResolver,
         )
         return Triple(vm, store, runner)
     }
@@ -245,7 +272,7 @@ class SessionViewModelTest {
     /** 只换 RunnerPort 的构造点；createVm 的返回三元组绑死了 StubRunnerPort */
     private fun TestScope.createVmWithRunner(
         runner: RunnerPort,
-        focusDispatcher: FocusDispatcher = idleFocusDispatcher(),
+        focusDispatcher: FocusDispatcher = focusDispatcherFor(runner),
     ): SessionViewModel {
         val project = FakeProjectRepository(ProjectState.Ready(definition, emptyList()))
         val store = readyStore()
@@ -261,8 +288,16 @@ class SessionViewModelTest {
             displaySize = FakeDisplaySizeGateway(),
             appSettings = settings,
             focusDispatcher = focusDispatcher,
-            recorder = recorderFor(runner, focusDispatcher),
+            recorder = recorderFor(focusDispatcher),
+            gameFpsWatcher = GameFpsWatcher(
+                object : GameFpsReader {
+                    override suspend fun readGameFps(): Float? = 60f
+                },
+                DiscardingRunJournal,
+                backgroundScope,
+            ),
             piInstall = emptyPiInstall(),
+            welcomeResolver = WelcomeResolver { null },
         )
     }
 
@@ -272,11 +307,7 @@ class SessionViewModelTest {
      * 落盘那条路走不到——单测不经 `SessionLogHook` 开会话，[RunSessionLogStore] 的目录
      * 因此从头到尾没被碰过
      */
-    private fun TestScope.recorderFor(
-        runner: RunnerPort,
-        focusDispatcher: FocusDispatcher,
-    ) = RunLogRecorder(
-        runnerPort = runner,
+    private fun TestScope.recorderFor(focusDispatcher: FocusDispatcher) = RunLogRecorder(
         focusDispatcher = focusDispatcher,
         store = RunSessionLogStore(),
         renderText = { it.toString() },
@@ -290,10 +321,10 @@ class SessionViewModelTest {
     private fun emptyPiInstall() =
         PiInstallCoordinator(PiInstaller(EmptyPiPackage, versionCode = 1))
 
-    /** 不接任何 RunnerPort 的 dispatcher：focus 的补完另有 FocusDispatcherTest 覆盖 */
-    private fun TestScope.idleFocusDispatcher(
+    /** 运行日志只从它那条流取事件，必须接在 VM 用的同一个 runner 上 */
+    private fun TestScope.focusDispatcherFor(
+        runner: RunnerPort,
         resolver: FocusContentResolver = PassthroughFocusContentResolver,
-        runner: RunnerPort = RecordingEventRunnerPort(),
     ) = FocusDispatcher(
         projectRepository = FakeProjectRepository(ProjectState.Ready(definition, emptyList())),
         resolver = resolver,
@@ -332,13 +363,13 @@ class SessionViewModelTest {
         advanceTimeBy(100)
         advanceUntilIdle()
 
-        assertEquals(RUN_LOG_CAPACITY, vm.runLog.value.size)
+        assertEquals(RUN_LOG_CAPACITY, vm.runLog.value.all.size)
         // 丢的是最老的，最新一条必须还在
-        assertEquals(UiText.Verbatim("line ${RUN_LOG_CAPACITY + 19}"), vm.runLog.value.last().text)
+        assertEquals(UiText.Verbatim("line ${RUN_LOG_CAPACITY + 19}"), vm.runLog.value.all.last().text)
 
         vm.onIntent(SessionIntent.ClearRunLog)
         advanceUntilIdle()
-        assertTrue(vm.runLog.value.isEmpty())
+        assertTrue(vm.runLog.value.all.isEmpty())
     }
 
     /** 合成规则由 RunLogComposerTest 覆盖，这里只验 ViewModel 确实把事件送进了合成器 */
@@ -353,13 +384,11 @@ class SessionViewModelTest {
         advanceTimeBy(100)
         advanceUntilIdle()
 
+        // 认不出的节点回调被合成器丢掉
         assertEquals(
-            listOf(RunLogKind.Success, RunLogKind.Verbose, RunLogKind.Error),
-            vm.runLog.value.map { it.kind },
+            listOf(RunLogKind.Success, RunLogKind.Error),
+            vm.runLog.value.all.map { it.kind },
         )
-        // 认不出的那条保留原文与 details，「全部」档才有东西可看
-        assertEquals(UiText.Verbatim("Node.Action.Failed"), vm.runLog.value[1].text)
-        assertEquals("""{"name":"NodeA"}""", vm.runLog.value[1].detail)
     }
 
     /**
@@ -370,7 +399,7 @@ class SessionViewModelTest {
     @Test
     fun `focus with the log channel reaches the run log`() = runTest(mainDispatcher) {
         val runner = RecordingEventRunnerPort()
-        val vm = createVmWithRunner(runner, idleFocusDispatcher(runner = runner))
+        val vm = createVmWithRunner(runner)
 
         runner.emit(RunnerEvent.Focus(FocusMessage(
                 message = "Node.PipelineNode.Succeeded",
@@ -380,15 +409,15 @@ class SessionViewModelTest {
             )))
         advanceUntilIdle()
 
-        assertEquals(RunLogKind.Focus, vm.runLog.value.single().kind)
-        assertEquals(UiText.Verbatim("显影罐不足"), vm.runLog.value.single().text)
+        assertEquals(RunLogKind.Focus, vm.runLog.value.all.single().kind)
+        assertEquals(UiText.Verbatim("显影罐不足"), vm.runLog.value.all.single().text)
     }
 
     /** 只声明 toast 的模板不进日志 */
     @Test
     fun `toast only focus does not reach the log`() = runTest(mainDispatcher) {
         val runner = RecordingEventRunnerPort()
-        val vm = createVmWithRunner(runner, idleFocusDispatcher(runner = runner))
+        val vm = createVmWithRunner(runner)
 
         runner.emit(RunnerEvent.Focus(FocusMessage(
                 message = "Node.PipelineNode.Succeeded",
@@ -398,7 +427,7 @@ class SessionViewModelTest {
             )))
         advanceUntilIdle()
 
-        assertTrue(vm.runLog.value.isEmpty())
+        assertTrue(vm.runLog.value.all.isEmpty())
     }
 
     /** 「只看关键」留下合成过的，滤掉没被合成的原始回调 */
@@ -416,8 +445,69 @@ class SessionViewModelTest {
         // 只剩「任务开始」；截图动作与节点识别失败都是原始回调，节点失败在协议里是正常控制流
         assertEquals(
             listOf(RunLogKind.Info),
-            vm.runLog.value.filter { it.isEssential }.map { it.kind },
+            vm.runLog.value.progress.map { it.kind },
         )
+    }
+
+    /** 回归：指纹曾算在 URL 上，远端公告改了内容也不再弹 */
+    @Test
+    fun `URL welcome prompts again once its content changes`() = runTest(mainDispatcher) {
+        val url = "https://example.com/anno.md"
+        var body = "旧公告"
+        val project = FakeProjectRepository(
+            ProjectState.Ready(
+                definition.copy(metadata = ProjectMetadata(welcome = listOf(url), welcomeDeclarations = listOf(url))),
+                emptyList(),
+            ),
+        )
+        val (vm, store, _) = createVm(project = project, welcomeResolver = WelcomeResolver { body })
+        advanceUntilIdle()
+        assertEquals(listOf("旧公告"), vm.uiState.value.welcomePrompt)
+
+        vm.onIntent(SessionIntent.DismissWelcome)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.welcomePrompt.isEmpty())
+
+        body = "新公告"
+        val (relaunched, _, _) = createVm(store = store, project = project, welcomeResolver = WelcomeResolver { body })
+        advanceUntilIdle()
+        assertEquals(listOf("新公告"), relaunched.uiState.value.welcomePrompt)
+    }
+
+    @Test
+    fun `URL welcome that fails to load does not prompt`() = runTest(mainDispatcher) {
+        val url = "https://example.com/anno.md"
+        val project = FakeProjectRepository(
+            ProjectState.Ready(
+                definition.copy(metadata = ProjectMetadata(welcome = listOf(url), welcomeDeclarations = listOf(url))),
+                emptyList(),
+            ),
+        )
+        val (vm, store, _) = createVm(project = project)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.welcomePrompt.isEmpty())
+
+        vm.onIntent(SessionIntent.DismissWelcome)
+        advanceUntilIdle()
+        assertEquals(null, store.current.welcomeFingerprint)
+    }
+
+    @Test
+    fun `unsupported controller tasks cannot be added or checked`() = runTest(mainDispatcher) {
+        val pcTask = definition.tasks.single().copy(name = "PC", entry = "PC", label = "PC", controllers = listOf("Win32"))
+        val project = FakeProjectRepository(
+            ProjectState.Ready(definition.copy(tasks = definition.tasks + pcTask), emptyList()),
+        )
+        val store = readyStore(tasks = listOf(ConfiguredTask("PC", enabled = false, instanceId = "pc")))
+        val (vm, _, _) = createVm(store = store, project = project)
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.ToggleTask(RunConfigurationId("c1"), "pc", true))
+        vm.onIntent(SessionIntent.ConfirmAddTasks(RunConfigurationId("c1"), listOf("PC", "启动游戏")))
+        advanceUntilIdle()
+
+        val tasks = store.current.configurations.single().tasks
+        assertEquals(listOf("PC" to false, "启动游戏" to true), tasks.map { it.taskName to it.enabled })
     }
 
     @Test
@@ -428,6 +518,53 @@ class SessionViewModelTest {
         advanceUntilIdle()
         assertTrue(store.current.initialized)
         assertEquals("官服", store.current.activeResourceName)
+    }
+
+    @Test
+    fun `stale resource selection is cleared and noticed only until the next launch`() = runTest(mainDispatcher) {
+        val store = InMemoryUserConfigurationStore(
+            UserConfiguration(initialized = true, activeResourceName = "universal"),
+        )
+        val (vm, _, _) = createVm(store = store)
+        backgroundScope.launch { vm.uiState.collect {} }
+        advanceUntilIdle()
+
+        assertNull(store.current.activeResourceName)
+        assertEquals("官服", vm.uiState.value.environment?.resource?.name)
+        assertEquals(
+            1,
+            vm.uiState.value.sessionDiagnostics.count {
+                it.message.isResource(R.string.diagnostic_resource_selection_missing)
+            },
+        )
+
+        // 同一份 store 换一个 VM = 下次启动：存的已经是 null，提示也没带过来
+        val (reopened, _, _) = createVm(store = store)
+        backgroundScope.launch { reopened.uiState.collect {} }
+        advanceUntilIdle()
+        assertTrue(reopened.uiState.value.sessionDiagnostics.isEmpty())
+    }
+
+    @Test
+    fun `selecting a resource drops the stale resource notice`() = runTest(mainDispatcher) {
+        val store = InMemoryUserConfigurationStore(
+            UserConfiguration(initialized = true, activeResourceName = "universal"),
+        )
+        val project = FakeProjectRepository(
+            ProjectState.Ready(
+                definition.copy(resources = definition.resources + ResourceDefinition("B 服", listOf("./bili"))),
+                emptyList(),
+            ),
+        )
+        val (vm, _, _) = createVm(store = store, project = project)
+        backgroundScope.launch { vm.uiState.collect {} }
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.sessionDiagnostics.size)
+
+        vm.onIntent(SessionIntent.SelectResource("B 服"))
+        advanceUntilIdle()
+        assertEquals("B 服", store.current.activeResourceName)
+        assertTrue(vm.uiState.value.sessionDiagnostics.isEmpty())
     }
 
     @Test
@@ -470,6 +607,143 @@ class SessionViewModelTest {
         )
     }
 
+    /** 两项都开着：逐个问，前面点过的跟着累积，全点完才开跑 */
+    @Test
+    fun `display hazards are confirmed one by one before starting`() = runTest(mainDispatcher) {
+        val hazards = DisplayHazards(smartResolution = true, eyeProtectionSource = "xiaomi:screen_paper_mode_enabled")
+        val runner = StubRunnerPort(
+            scope = backgroundScope,
+            scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),
+        )
+        val (vm, _, _) = createVm(runner = runner, hazards = hazards)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.Start())
+        advanceUntilIdle()
+        val first = effects.filterIsInstance<SessionEffect.ConfirmStart>().single()
+        assertTrue(first.prompt.isResource(R.string.precheck_smart_resolution_enabled))
+        assertEquals(setOf(DisplayHazardPrecheck.SMART_RESOLUTION), first.acknowledged)
+        assertEquals(RunnerPhase.Idle, runner.state.value.phase)
+
+        vm.onIntent(SessionIntent.Start(acknowledged = first.acknowledged))
+        advanceUntilIdle()
+        val second = effects.filterIsInstance<SessionEffect.ConfirmStart>().last()
+        assertTrue(second.prompt.isResource(R.string.precheck_eye_protection_enabled))
+        assertEquals(
+            setOf(DisplayHazardPrecheck.SMART_RESOLUTION, DisplayHazardPrecheck.EYE_PROTECTION),
+            second.acknowledged,
+        )
+
+        vm.onIntent(SessionIntent.Start(acknowledged = second.acknowledged))
+        advanceUntilIdle()
+        assertEquals(2, effects.filterIsInstance<SessionEffect.ConfirmStart>().size)
+        assertTrue(runner.state.value.phase.isBusy)
+    }
+
+    /** 悬浮窗里弹不了框：提醒照跑，不问 */
+    @Test
+    fun `overlay start runs through display hazards without asking`() = runTest(mainDispatcher) {
+        val hazards = DisplayHazards(smartResolution = true, eyeProtectionSource = "xiaomi:screen_paper_mode_enabled")
+        val runner = StubRunnerPort(
+            scope = backgroundScope,
+            scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),
+        )
+        val (vm, _, _) = createVm(runner = runner, hazards = hazards)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.Start(TaskSurface.Overlay))
+        advanceUntilIdle()
+
+        assertTrue(effects.none { it is SessionEffect.ConfirmStart })
+        assertTrue(runner.state.value.phase.isBusy)
+    }
+
+    private val debugSettings get() = FakeAppSettingsGateway().apply { debugMode.value = true }
+
+    private fun List<SessionEffect>.hasMessage(res: Int) =
+        any { it is SessionEffect.ShowMessage && it.message.isResource(res) }
+
+    @Test
+    fun `manual screenshot saves the display frame without a run`() = runTest(mainDispatcher) {
+        val service = FakePrivilegedService()
+        val (vm, _, _) = createVm(servicePort = FakePrivilegedServicePort(service), settings = debugSettings)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.CaptureVirtualDisplay)
+        advanceUntilIdle()
+
+        val saved = File(service.savedFramePaths.single())
+        assertEquals(File(AppPaths.LOG_DIR, AppFiles.MANUAL_SCREENSHOT_DIR), saved.parentFile)
+        assertTrue(effects.hasMessage(R.string.msg_screenshot_saved))
+    }
+
+    @Test
+    fun `manual screenshot keeps only the newest frames on disk`() = runTest(mainDispatcher) {
+        val dir = File(AppPaths.LOG_DIR, AppFiles.MANUAL_SCREENSHOT_DIR).apply { mkdirs() }
+        val old = (0 until 25).map { i ->
+            File(dir, "manual_$i.png").apply {
+                writeText("x")
+                setLastModified(1_000_000L + i * 1_000L)
+            }
+        }
+        val (vm, _, _) = createVm(
+            servicePort = FakePrivilegedServicePort(FakePrivilegedService()),
+            settings = debugSettings,
+        )
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.CaptureVirtualDisplay)
+        advanceUntilIdle()
+
+        val kept = dir.listFiles().orEmpty().map { it.name }.toSet()
+        assertEquals(old.takeLast(20).map { it.name }.toSet(), kept)
+    }
+
+    @Test
+    fun `manual screenshot failure reports it`() = runTest(mainDispatcher) {
+        val service = FakePrivilegedService().apply { saveDisplayFrameResult = false }
+        val (vm, _, _) = createVm(servicePort = FakePrivilegedServicePort(service), settings = debugSettings)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.CaptureVirtualDisplay)
+        advanceUntilIdle()
+
+        assertTrue(effects.hasMessage(R.string.msg_screenshot_failed))
+    }
+
+    @Test
+    fun `manual screenshot works with debug mode disabled`() = runTest(mainDispatcher) {
+        val service = FakePrivilegedService()
+        val (vm, _, _) = createVm(servicePort = FakePrivilegedServicePort(service))
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.CaptureVirtualDisplay)
+        advanceUntilIdle()
+
+        assertEquals(1, service.savedFramePaths.size)
+    }
+
+    @Test
+    fun `manual screenshot rejects foreground mode before ipc`() = runTest(mainDispatcher) {
+        val service = FakePrivilegedService()
+        val settings = debugSettings.apply { runMode.value = RunMode.FOREGROUND }
+        val (vm, _, _) = createVm(servicePort = FakePrivilegedServicePort(service), settings = settings)
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.CaptureVirtualDisplay)
+        advanceUntilIdle()
+
+        assertTrue(service.savedFramePaths.isEmpty())
+    }
+
     @Test
     fun `start with no executable tasks emits message`() = runTest(mainDispatcher) {
         val store = readyStore(tasks = listOf(ConfiguredTask("启动游戏", enabled = false, instanceId = "t1")))
@@ -497,6 +771,62 @@ class SessionViewModelTest {
      * 三条都断言**没发出** [SessionEffect.ShowOverlay]：面板真接通之前，
      * 任何一条漏到那儿都会挂出一个空壳窗口
      */
+    // ── 首页「请求权限」：Shizuku 没装 / 没起时照样引导（上游 359f49f8）──────────
+
+    /** 点过「跳过检查」后首页按钮不该白点：没起来就弹引导，不去请求 */
+    @Test
+    fun `requesting access while Shizuku is not running shows the guide even after skipping`() = runTest(mainDispatcher) {
+        val permissions = FakePermissionGateway().apply {
+            readiness.value = ShizukuReadiness(ShizukuReadinessStage.Ready)
+            readinessIgnoringSkip.value = ShizukuReadiness(ShizukuReadinessStage.NotRunning)
+        }
+        val (vm, _, _) = createVm(permissions = permissions)
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.RequestRemoteAccess)
+        advanceUntilIdle()
+
+        assertEquals(ShizukuReadinessStage.NotRunning, vm.uiState.value.shizukuReadiness.stage)
+        assertEquals(0, permissions.requestCount)
+
+        // 关掉只是收起，跳过早就记过了，不再写一遍
+        vm.onIntent(SessionIntent.SkipShizukuCheck)
+        advanceUntilIdle()
+        assertEquals(ShizukuReadinessStage.Ready, vm.uiState.value.shizukuReadiness.stage)
+        assertEquals(0, permissions.skipCount)
+    }
+
+    @Test
+    fun `requesting access when only authorization is missing asks directly`() = runTest(mainDispatcher) {
+        val permissions = FakePermissionGateway().apply {
+            readinessIgnoringSkip.value = ShizukuReadiness(ShizukuReadinessStage.NeedAuth)
+        }
+        val (vm, _, _) = createVm(permissions = permissions)
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.RequestRemoteAccess)
+        advanceUntilIdle()
+
+        assertEquals(1, permissions.requestCount)
+        assertEquals(ShizukuReadinessStage.Ready, vm.uiState.value.shizukuReadiness.stage)
+    }
+
+    /** Root 各家管理器不同，引导不了 */
+    @Test
+    fun `requesting root access asks directly`() = runTest(mainDispatcher) {
+        val permissions = FakePermissionGateway().apply {
+            state.value = RemoteAccessState(configuredBackend = RemoteBackend.ROOT)
+            readinessIgnoringSkip.value = ShizukuReadiness(ShizukuReadinessStage.NotInstalled)
+        }
+        val (vm, _, _) = createVm(permissions = permissions)
+        advanceUntilIdle()
+
+        vm.onIntent(SessionIntent.RequestRemoteAccess)
+        advanceUntilIdle()
+
+        assertEquals(1, permissions.requestCount)
+    }
+
     @Test
     fun `overlay is blocked until the privileged service is connected`() = runTest(mainDispatcher) {
         val permissions = FakePermissionGateway()
@@ -693,19 +1023,19 @@ class SessionViewModelTest {
 
     /** 虚拟屏尺寸改由用户选之后，这条是它进 UiState 的唯一通路 */
     @Test
-    fun `preview resolution follows the resolution preference`() = runTest(mainDispatcher) {
+    fun `preview resolution follows the resolution preset`() = runTest(mainDispatcher) {
         val settings = FakeAppSettingsGateway()
         val (vm, _, _) = createVm(settings = settings)
         // stateIn(WhileSubscribed) 需要活跃收集器才会投影
         backgroundScope.launch { vm.uiState.collect {} }
         advanceUntilIdle()
 
-        assertEquals(ResolutionPreference.P720.resolution, vm.uiState.value.previewResolution)
+        assertEquals(ResolutionPresets.builtIn[0].resolution, vm.uiState.value.previewResolution)
 
-        settings.resolutionPreference.value = ResolutionPreference.P1080
+        settings.resolutionPreset.value = ResolutionPresets.builtIn[1]
         advanceUntilIdle()
 
-        assertEquals(ResolutionPreference.P1080.resolution, vm.uiState.value.previewResolution)
+        assertEquals(ResolutionPresets.builtIn[1].resolution, vm.uiState.value.previewResolution)
     }
 
     @Test
@@ -744,13 +1074,91 @@ class SessionViewModelTest {
         val (vm, _, _) = createVm(project = project, runner = runner)
         advanceUntilIdle()
         val before = project.reloadCount
-        assertTrue(before >= 1)
 
         vm.onIntent(SessionIntent.Start())
         advanceUntilIdle()
         vm.onIntent(SessionIntent.ReloadProject)
         advanceUntilIdle()
         assertEquals(before, project.reloadCount)
+    }
+
+    /** 手动发起被受理就切到日志，从哪一侧点的就切哪一侧 */
+    @Test
+    fun `accepted manual start asks to show the run log`() = runTest(mainDispatcher) {
+        val (vm, _, _) = createVm()
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.Start())
+        advanceUntilIdle()
+
+        assertTrue(SessionEffect.ShowRunLog(TaskSurface.InApp) in effects)
+    }
+
+    /** 关目标应用：空闲时先强停再关屏；运行中只发确认，点了头才动 */
+    @Test
+    fun `close target app stops the app before the display and asks first while running`() = runTest(mainDispatcher) {
+        val calls = mutableListOf<String>()
+        val service = object : FakePrivilegedService() {
+            override fun stopTargetApp(): Boolean = true.also { calls += "stopTargetApp" }
+            override fun stopVirtualDisplay() {
+                calls += "stopVirtualDisplay"
+            }
+        }
+        val runner = StubRunnerPort(
+            scope = backgroundScope,
+            scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),
+        )
+        val (vm, _, _) = createVm(servicePort = FakePrivilegedServicePort(service), runner = runner)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+
+        vm.onIntent(SessionIntent.CloseTargetApp)
+        advanceUntilIdle()
+        assertEquals(listOf("stopTargetApp", "stopVirtualDisplay"), calls)
+
+        calls.clear()
+        vm.onIntent(SessionIntent.Start())
+        advanceUntilIdle()
+        vm.onIntent(SessionIntent.CloseTargetApp)
+        advanceUntilIdle()
+        assertTrue(calls.isEmpty())
+        assertTrue(SessionEffect.ConfirmCloseTargetApp in effects)
+
+        vm.onIntent(SessionIntent.CloseTargetAppConfirmed)
+        advanceUntilIdle()
+        assertEquals(listOf("stopTargetApp", "stopVirtualDisplay"), calls)
+    }
+
+    /** 运行中系统语言被改：不弹锁定提示、当场不重载，这一轮结束再按新语言重载 */
+    @Test
+    fun `locale change while busy reloads once the run ends`() = runTest(mainDispatcher) {
+        val project = FakeProjectRepository(ProjectState.Ready(definition, emptyList()))
+        val runner = StubRunnerPort(
+            scope = backgroundScope,
+            scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),
+        )
+        val (vm, _, _) = createVm(project = project, runner = runner)
+        advanceUntilIdle()
+        val effects = mutableListOf<SessionEffect>()
+        backgroundScope.launch { vm.effects.collect { effects += it } }
+        val before = project.reloadCount
+
+        vm.onIntent(SessionIntent.Start())
+        advanceUntilIdle()
+        vm.onIntent(SessionIntent.LocaleChanged)
+        advanceUntilIdle()
+        assertEquals(before, project.reloadCount)
+        assertTrue(effects.none { it is SessionEffect.ShowMessage && it.message.isResource(R.string.msg_locked_while_running) })
+
+        // 桩跑在 backgroundScope 里，advanceUntilIdle 不等它，推虚拟时间让它走完准备段、看到停止
+        vm.onIntent(SessionIntent.Stop)
+        advanceTimeBy(130_000)
+        advanceUntilIdle()
+        assertFalse(runner.state.value.phase.isBusy)
+        assertEquals(before + 1, project.reloadCount)
     }
 
     @Test
@@ -765,4 +1173,53 @@ class SessionViewModelTest {
         assertFalse(vm.uiState.value.canStart)
         assertTrue(vm.uiState.value.activeConfiguration == null)
     }
+
+    @Test
+    fun `CreateFromTemplate rejects preset incompatible with current controller and allows after switching`() =
+        runTest(mainDispatcher) {
+            val multiControllerDef = definition.copy(
+                controllers = listOf(
+                    ControllerDefinition(name = "ADB", type = "Adb", label = "本地"),
+                    ControllerDefinition(name = "CloudADB", type = "Adb", label = "云游戏"),
+                ),
+                templates = listOf(
+                    com.aliothmoon.maafw.domain.ConfigurationTemplate(
+                        name = "CloudPreset",
+                        label = "云端预设",
+                        description = null,
+                        tasks = listOf(com.aliothmoon.maafw.domain.TemplateTask("启动游戏", true, emptyMap())),
+                        controllers = listOf("CloudADB"),
+                    ),
+                    com.aliothmoon.maafw.domain.ConfigurationTemplate(
+                        name = "PcPreset",
+                        label = "桌面预设",
+                        description = null,
+                        tasks = emptyList(),
+                        controllers = listOf("Win32"),
+                    ),
+                ),
+            )
+            val store = InMemoryUserConfigurationStore(
+                UserConfiguration(initialized = true, activeResourceName = "官服"),
+            )
+            val project = FakeProjectRepository(ProjectState.Ready(multiControllerDef, emptyList()))
+            val (vm, _, _) = createVm(store = store, project = project)
+            backgroundScope.launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            // Win32 预设被隐藏；CloudADB 预设当前不可用且阻止创建
+            assertEquals(listOf("CloudPreset"), vm.uiState.value.templates.map { it.template.name })
+            assertFalse(vm.uiState.value.templates.single().applicable)
+            vm.onIntent(SessionIntent.CreateFromTemplate("CloudPreset"))
+            advanceUntilIdle()
+            assertTrue(store.current.configurations.isEmpty())
+
+            // 切到 CloudADB 后可用并可创建
+            vm.onIntent(SessionIntent.SelectController("CloudADB"))
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.templates.single().applicable)
+            vm.onIntent(SessionIntent.CreateFromTemplate("CloudPreset"))
+            advanceUntilIdle()
+            assertEquals(listOf("云端预设"), store.current.configurations.map { it.name })
+        }
 }

@@ -1,12 +1,15 @@
 package com.aliothmoon.maafw.settings
 
+import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.domain.ControllerDefinition
 import com.aliothmoon.maafw.domain.ProjectDefinition
 import com.aliothmoon.maafw.domain.ProjectMetadata
 import com.aliothmoon.maafw.privileged.FakePermissionGateway
 import com.aliothmoon.maafw.project.FakeProjectRepository
 import com.aliothmoon.maafw.project.ProjectState
+import com.aliothmoon.maafw.i18n.isResource
 import com.aliothmoon.maafw.SystemApkInstaller
+import com.aliothmoon.maafw.update.AndroidAbi
 import com.aliothmoon.maafw.update.DownloadedUpdate
 import com.aliothmoon.maafw.update.OkHttpUpdateDownloader
 import com.aliothmoon.maafw.update.ResolvedUpdate
@@ -19,6 +22,8 @@ import com.aliothmoon.maafw.update.UpdateDownloadFailure
 import com.aliothmoon.maafw.update.UpdateInfo
 import com.aliothmoon.maafw.update.UpdateResolveRequest
 import com.aliothmoon.maafw.update.UpdateResolveResult
+import com.aliothmoon.maafw.update.CdkVerification
+import com.aliothmoon.maafw.update.CdkVerifyRequest
 import com.aliothmoon.maafw.update.UpdateService
 import com.aliothmoon.maafw.update.UpdateSource
 import io.mockk.coEvery
@@ -26,9 +31,12 @@ import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -72,6 +80,7 @@ class SettingsViewModelTest {
         var downloaded: ResolvedUpdate? = null
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } coAnswers {
                     val request = firstArg<UpdateCheckRequest>()
                     checkSources += request.source
@@ -106,9 +115,9 @@ class SettingsViewModelTest {
         viewModel.onIntent(SettingsIntent.DownloadUpdate)
         advanceUntilIdle()
 
-        // 手动一次 + 填 CDK 触发的静默检查一次；都打所选的 Mirror酱 源
-        assertEquals(2, checkRequests.size)
-        assertEquals(listOf(UpdateSource.MIRRORCHYAN, UpdateSource.MIRRORCHYAN), checkSources)
+        // 只有手动那一次；填 CDK 走的是 verifyCdk，不再白发一次检查
+        assertEquals(1, checkRequests.size)
+        assertEquals(listOf(UpdateSource.MIRRORCHYAN), checkSources)
         assertEquals(UpdateChannel.BETA, checkRequests.first().channel)
 
         // 只有下载这一次 resolve，源与 CDK 都来自设置
@@ -126,6 +135,7 @@ class SettingsViewModelTest {
         val resolveRequests = mutableListOf<UpdateResolveRequest>()
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } coAnswers {
                     checkSources += firstArg<UpdateCheckRequest>().source
                     UpdateCheckResult.UpdateAvailable(UpdateSource.GITHUB, UpdateInfo("2.0.0"))
@@ -155,6 +165,7 @@ class SettingsViewModelTest {
         var resolved = false
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } returns
                     UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
                 coEvery { resolve(any()) } coAnswers {
@@ -182,6 +193,7 @@ class SettingsViewModelTest {
         var requests = 0
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } coAnswers {
                     requests++
                     gate.await()
@@ -198,11 +210,45 @@ class SettingsViewModelTest {
         gate.complete(Unit)
     }
 
+    /** 已是最新只弹 Toast，不在首页留结果行 */
+    @Test
+    fun `manual check that is up to date emits a message`() = runTest {
+        val viewModel = viewModel(
+            service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
+                coEvery { check(any()) } returns UpdateCheckResult.UpToDate(UpdateSource.MIRRORCHYAN, "1.0.0")
+            },
+        )
+        val effects = mutableListOf<SettingsEffect>()
+        backgroundScope.launch { viewModel.effects.collect { effects += it } }
+
+        viewModel.onIntent(SettingsIntent.CheckUpdate)
+        advanceUntilIdle()
+
+        val message = (effects.single() as SettingsEffect.ShowMessage).message
+        assertTrue(message.isResource(R.string.settings_update_up_to_date))
+        assertNull(latestPanel(viewModel).errorPrompt)
+    }
+
+    @Test
+    fun `page scale is stored and reflected in ui state`() = runTest {
+        val settings = FakeAppSettingsGateway()
+        val viewModel = viewModel(settings = settings)
+        backgroundScope.launch { viewModel.uiState.collect {} }
+
+        viewModel.onIntent(SettingsIntent.SetUiScale(105))
+        advanceUntilIdle()
+
+        assertEquals(105, settings.uiScale.value)
+        assertEquals(105, viewModel.uiState.value.uiScale)
+    }
+
     @Test
     fun `startup check pops prompt when update available and auto download off`() = runTest {
         var checks = 0
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } coAnswers {
                     checks++
                     UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
@@ -224,6 +270,7 @@ class SettingsViewModelTest {
         var checks = 0
         viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } coAnswers {
                     checks++
                     UpdateCheckResult.UpToDate(UpdateSource.MIRRORCHYAN, "1.0.0")
@@ -236,16 +283,21 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `startup check stays silent on up to date`() = runTest {
+    fun `startup check that is up to date only toasts`() = runTest {
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } returns
                     UpdateCheckResult.UpToDate(UpdateSource.MIRRORCHYAN, "1.0.0")
             },
             settings = FakeAppSettingsGateway().also { it.setAutoCheckUpdate(true) },
         )
+        val effects = mutableListOf<SettingsEffect>()
+        backgroundScope.launch { viewModel.effects.collect { effects += it } }
         advanceUntilIdle()
 
+        val message = (effects.single() as SettingsEffect.ShowMessage).message
+        assertTrue(message.isResource(R.string.settings_update_up_to_date))
         val panel = latestPanel(viewModel)
         assertNull(panel.updatePrompt)
         assertNull(panel.errorPrompt)
@@ -258,6 +310,7 @@ class SettingsViewModelTest {
     fun `startup check failure pops error dialog`() = runTest {
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } returns
                     UpdateCheckResult.SourceFailed(UpdateSource.MIRRORCHYAN, UpdateCheckFailure.NETWORK)
             },
@@ -270,11 +323,30 @@ class SettingsViewModelTest {
         assertNull(panel.updatePrompt)
     }
 
+    /** PI 没配更新源是合法的，每次启动都弹错误窗用户也无从下手 */
+    @Test
+    fun `startup check stays quiet when the source is not configured`() = runTest {
+        val viewModel = viewModel(
+            service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
+                coEvery { check(any()) } returns
+                    UpdateCheckResult.SourceFailed(UpdateSource.MIRRORCHYAN, UpdateCheckFailure.MISSING_CONFIGURATION)
+            },
+            settings = FakeAppSettingsGateway().also { it.setAutoCheckUpdate(true) },
+        )
+        advanceUntilIdle()
+
+        val panel = latestPanel(viewModel)
+        assertNull(panel.errorPrompt)
+        assertFalse(panel.checking)
+    }
+
     @Test
     fun `startup auto download downloads and installs without prompt`() = runTest {
         var downloaded = false
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } returns
                     UpdateCheckResult.UpdateAvailable(UpdateSource.GITHUB, UpdateInfo("2.0.0"))
                 coEvery { resolve(any()) } returns UpdateResolveResult.Resolved(
@@ -303,12 +375,15 @@ class SettingsViewModelTest {
         assertFalse(panel.downloading)
     }
 
+    /** 填 CDK 只验 CDK：不检查、不解析下载地址，面板只多一行状态 */
     @Test
-    fun `filling cdk triggers a silent check without any prompt`() = runTest {
+    fun `filling cdk verifies it without checking or resolving`() = runTest {
         var checks = 0
         var validations = 0
+        val verified = mutableListOf<CdkVerifyRequest>()
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { resolve(any()) } coAnswers {
                     validations++
                     UpdateResolveResult.Resolved(
@@ -319,30 +394,84 @@ class SettingsViewModelTest {
                     checks++
                     UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
                 }
+                coEvery { verifyCdk(capture(verified)) } returns CdkVerification.Valid(expiresAtSec = 1_900_000_000L)
             },
         )
         advanceUntilIdle()
-        assertEquals(0, checks)
 
         viewModel.onIntent(SettingsIntent.SetMirrorchyanCdk("cdk-1"))
         advanceUntilIdle()
-        // 静默：查一次但不验证，结果整个丢弃，面板状态一个字段都不动
-        assertEquals(1, checks)
+        assertEquals(0, checks)
         assertEquals(0, validations)
+        assertEquals("cdk-1", verified.single().cdk)
+        assertEquals("mirror-rid", verified.single().mirrorchyanRid)
         val panel = latestPanel(viewModel)
+        assertEquals(CdkStatus.Done(CdkVerification.Valid(1_900_000_000L)), panel.cdkStatus)
         assertNull(panel.updatePrompt)
         assertNull(panel.errorPrompt)
-        assertNull(panel.checkResult)
 
+        // 清空 CDK：状态行跟着撤，不再发请求
         viewModel.onIntent(SettingsIntent.SetMirrorchyanCdk(""))
         advanceUntilIdle()
-        assertEquals(1, checks)
+        assertEquals(1, verified.size)
+        assertEquals(CdkStatus.None, latestPanel(viewModel).cdkStatus)
+    }
+
+    /** 输完一秒内又清空：防抖不能把清空前那份吐出去验，状态行也不能卡在「正在验证」 */
+    @Test
+    fun `clearing the cdk within the debounce window verifies nothing`() = runTest {
+        val verified = mutableListOf<CdkVerifyRequest>()
+        val viewModel = viewModel(
+            service = mockk {
+                coEvery { check(any()) } returns
+                    UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
+                coEvery { verifyCdk(capture(verified)) } returns CdkVerification.Valid(null)
+            },
+        )
+        advanceUntilIdle()
+
+        viewModel.onIntent(SettingsIntent.SetMirrorchyanCdk("cdk-1"))
+        advanceTimeBy(500)
+        viewModel.onIntent(SettingsIntent.SetMirrorchyanCdk(""))
+        advanceUntilIdle()
+
+        assertEquals(emptyList<CdkVerifyRequest>(), verified)
+        assertEquals(CdkStatus.None, latestPanel(viewModel).cdkStatus)
+    }
+
+    /** 已验过有效的，进页再验时碰上网络失败不降级 */
+    @Test
+    fun `a verified cdk survives a later network failure`() = runTest {
+        val results = ArrayDeque(listOf(CdkVerification.Valid(null), CdkVerification.Unverified))
+        val viewModel = viewModel(
+            service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
+                coEvery { verifyCdk(any()) } coAnswers { results.removeFirst() }
+            },
+        )
+        viewModel.onIntent(SettingsIntent.SetMirrorchyanCdk("cdk-1"))
+        advanceUntilIdle()
+
+        viewModel.onIntent(SettingsIntent.VerifyCdk)
+        advanceUntilIdle()
+
+        assertEquals(CdkStatus.Done(CdkVerification.Valid(null)), latestPanel(viewModel).cdkStatus)
+    }
+
+    @Test
+    fun `days left rounds up and reports expired as zero`() {
+        val now = 1_000_000_000_000L
+        assertEquals(null, cdkDaysLeft(null, now))
+        assertEquals(0, cdkDaysLeft(now / 1_000, now))
+        assertEquals(1, cdkDaysLeft(now / 1_000 + 60, now))
+        assertEquals(8, cdkDaysLeft(now / 1_000 + 7 * 86_400 + 1, now))
     }
 
     @Test
     fun `download with invalid cdk pops error dialog`() = runTest {
         val viewModel = viewModel(
             service = mockk {
+                coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
                 coEvery { check(any()) } returns
                     UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
                 coEvery { resolve(any()) } returns
@@ -411,6 +540,38 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `download speed is sampled while downloading and drops when it stalls`() = runTest {
+        val viewModel = viewModel(
+            downloader = mockk {
+                coEvery { download(any(), any()) } coAnswers {
+                    val onProgress = secondArg<(Long, Long) -> Unit>()
+                    for (step in 0..8) {
+                        onProgress(step * 256L * 1024, 64L * 1024 * 1024)
+                        delay(250)
+                    }
+                    awaitCancellation()
+                }
+            },
+            settings = FakeAppSettingsGateway().also { it.updateSource.value = UpdateSource.GITHUB },
+            clockMillis = { testScheduler.currentTime },
+        )
+        viewModel.onIntent(SettingsIntent.CheckUpdate)
+        advanceUntilIdle()
+        viewModel.onIntent(SettingsIntent.DownloadUpdate)
+
+        // 采样一直在跑，不能 advanceUntilIdle
+        advanceTimeBy(2_100)
+        assertTrue(latestPanel(viewModel).bytesPerSecond > 0)
+
+        advanceTimeBy(4_000)
+        assertEquals(0L, latestPanel(viewModel).bytesPerSecond)
+
+        viewModel.onIntent(SettingsIntent.CancelDownload)
+        advanceUntilIdle()
+        assertFalse(latestPanel(viewModel).downloading)
+    }
+
+    @Test
     fun `update settings are locked while downloading`() = runTest {
         val settings = FakeAppSettingsGateway().also { it.updateSource.value = UpdateSource.GITHUB }
         val viewModel = viewModel(
@@ -469,6 +630,7 @@ class SettingsViewModelTest {
 
     private fun viewModel(
         service: UpdateService = mockk {
+            coEvery { verifyCdk(any()) } returns CdkVerification.Unverified
             coEvery { check(any()) } returns
                 UpdateCheckResult.UpdateAvailable(UpdateSource.MIRRORCHYAN, UpdateInfo("2.0.0"))
             coEvery { resolve(any()) } returns UpdateResolveResult.Resolved(
@@ -481,11 +643,12 @@ class SettingsViewModelTest {
             )
         },
         settings: AppSettingsGateway = FakeAppSettingsGateway(),
+        clockMillis: () -> Long = { 0L },
     ): SettingsViewModel {
         val definition = ProjectDefinition(
             name = "demo",
             version = "1",
-            controller = ControllerDefinition(),
+            controllers = listOf(ControllerDefinition()),
             resources = emptyList(),
             tasks = emptyList(),
             groups = emptyList(),
@@ -506,7 +669,8 @@ class SettingsViewModelTest {
                 coEvery { install(any()) } returns SystemApkInstaller.Result.Started
             },
             currentVersion = "1.0.0",
-            supportedAbis = listOf("arm64-v8a"),
+            abi = AndroidAbi.ARM64,
+            clockMillis = clockMillis,
         )
     }
 }

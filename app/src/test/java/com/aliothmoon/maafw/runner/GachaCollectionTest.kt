@@ -29,7 +29,7 @@ class GachaCollectionTest {
     }""") as JsonObject
     private fun task(name: String) = TaskDefinition(name, name, name, null, emptyList(), emptyList(), empty, emptyList(), emptyList(), true)
     private val definition = ProjectDefinition(
-        "demo", "1", ControllerDefinition(), listOf(ResourceDefinition("官服", listOf("resource/base"))),
+        "demo", "1", listOf(ControllerDefinition()), listOf(ResourceDefinition("官服", listOf("resource/base"))),
         listOf(task("日常"), task(GachaRunPlanBuilder.TASK_NAME)), emptyList(), emptyMap(), templates = emptyList(),
     )
     private val config = UserConfiguration(
@@ -88,12 +88,12 @@ class GachaCollectionTest {
 
     private class RecordingRunner : RunnerPort {
         override val state = MutableStateFlow(RunnerState())
-        override val events = emptyFlow<RunnerEvent>()
+        override val events = emptyFlow<RunnerEventEnvelope>()
         var stops = 0
         var plan: RunPlan? = null
-        override suspend fun start(plan: RunPlan): RunnerCommandResult {
+        override suspend fun start(plan: RunPlan, executionId: String): RunnerCommandResult {
             this.plan = plan
-            state.value = RunnerState(RunnerPhase.Running, ActiveExecution("execution", plan.runConfigurationId, null, 0, plan.tasks.size, emptyList()))
+            state.value = RunnerState(RunnerPhase.Running, ActiveExecution(executionId, plan.runConfigurationId, null, 0, plan.tasks.size, emptyList()))
             return RunnerCommandResult.Accepted
         }
         override suspend fun stop(): RunnerCommandResult { stops++; return RunnerCommandResult.Accepted }
@@ -103,7 +103,7 @@ class GachaCollectionTest {
         val runner = RecordingRunner()
         val store = InMemoryUserConfigurationStore(config)
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { piRoot() })
+            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() }, { piRoot() })
         assertEquals(RunLaunchResult.Started, launcher.launch(RunTrigger.Manual))
         assertEquals(listOf("日常"), runner.plan!!.tasks.map { it.taskName })
         launcher.stopGacha()
@@ -117,7 +117,7 @@ class GachaCollectionTest {
         val store = InMemoryUserConfigurationStore(config)
         val root = piRoot()
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { root })
+            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() }, { root })
         assertEquals(RunLaunchResult.Started, launcher.launch(RunTrigger.Manual, gacha = GachaCollectionRequest("a", true)))
         assertNotNull(launcher.gachaOwner.value)
         assertTrue(launcher.launch(RunTrigger.Manual, gacha = GachaCollectionRequest("a", false)) is RunLaunchResult.Blocked)
@@ -134,9 +134,17 @@ class GachaCollectionTest {
         val store = InMemoryUserConfigurationStore(config)
         val root = piRoot()
         val entered = CompletableDeferred<Unit>()
+        val precheck = object : RunPrecheck {
+            override val id = "blocking"
+            override suspend fun evaluate(ctx: RunContext): Verdict {
+                entered.complete(Unit)
+                CompletableDeferred<Verdict>().await()
+                return Verdict.Pass
+            }
+        }
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, listOf(RunPrecheck { entered.complete(Unit); CompletableDeferred<Verdict>().await() }),
-            emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { root })
+            runner, listOf(precheck),
+            emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() }, { root })
         val starting = async { launcher.launch(RunTrigger.Manual, gacha = GachaCollectionRequest("a", false)) }
         entered.await()
         assertNotNull(launcher.gachaOwner.value)

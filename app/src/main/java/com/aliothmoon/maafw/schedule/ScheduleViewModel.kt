@@ -1,7 +1,14 @@
 package com.aliothmoon.maafw.schedule
 
+import android.app.KeyguardManager
+import android.content.Context
+import com.aliothmoon.maafw.MaaDispatchers
 import androidx.lifecycle.ViewModel
 import com.aliothmoon.maafw.config.UserConfigurationStore
+import com.aliothmoon.maafw.domain.RemoteBackend
+import com.aliothmoon.maafw.domain.RunMode
+import com.aliothmoon.maafw.privileged.PermissionGateway
+import com.aliothmoon.maafw.settings.AppSettingsGateway
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -10,10 +17,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 定时规则的 Activity 作用域会话
@@ -23,6 +32,9 @@ import kotlinx.coroutines.launch
  *
  * 读 [UserConfigurationStore] 只为列出「跑哪份配置」的候选（id + 名字），
  * 不解析 PI、不做 resolve
+ *
+ * 读 [PermissionGateway] 与 [AppSettingsGateway] 只为调度环境检查（[ScheduleHealthLogic]），
+ * 授权动作仍由 SessionViewModel 那条路发起
  */
 /** 配置列表与当前激活项一起取；分两条流会让 combine 多一元且两者本就同源 */
 private data class ConfigurationSnapshot(
@@ -30,15 +42,98 @@ private data class ConfigurationSnapshot(
     val activeId: String?,
 )
 
+/** 健康检查要看的那几项设置，先合成一份再进总的 combine */
+private data class HealthSettings(
+    val backgroundMode: Boolean,
+    val screenSaverEnabled: Boolean,
+    val anyRuleUsesScreenSaver: Boolean,
+    val wakeUnlockType: String,
+    val wakeCredential: String,
+    val hasGesture: Boolean,
+)
+
+private data class HealthState(
+    val issues: List<ScheduleHealthIssue>,
+    val wizard: List<ScheduleHealthIssue>,
+    val backend: RemoteBackend,
+    val autoStart: AutoStartTarget? = null,
+)
+
 class ScheduleViewModel(
     private val store: ScheduleStrategyStore,
     private val alarms: ScheduleAlarmManager,
     private val triggerLog: ScheduleTriggerLog,
     configurationStore: UserConfigurationStore,
+    permissionGateway: PermissionGateway,
+    appSettings: AppSettingsGateway,
+    gestureStore: UnlockGestureStore,
+    context: Context,
 ) : ViewModel() {
 
+    private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val exactAlarmAllowed = MutableStateFlow(alarms.canScheduleExact())
+    private val deviceSecure = MutableStateFlow(readDeviceSecure())
+    private val wizardRequested = MutableStateFlow(false)
+    private val autoStartPrompt = MutableStateFlow<AutoStartTarget?>(null)
+    private val autoStartPrefs by lazy { AutoStartHelper.prefs(context) }
+    private val appContext = context.applicationContext
     private val loadedLog = MutableStateFlow<List<TriggerLogEntry>>(emptyList())
+
+    private val healthSettings: Flow<HealthSettings> = combine(
+        appSettings.runMode,
+        combine(appSettings.screenSaverEnabled, store.strategies) { saver, rules ->
+            // 一条都没启用时按要用屏保算：健康卡在建第一条规则之前就该把缺的报出来（见 ScheduleHealth.failingIssues）
+            val enabled = rules.filter { it.enabled }
+            saver to (enabled.isEmpty() || enabled.any { !it.hardwareScreenOff })
+        },
+        appSettings.wakeUnlockType,
+        appSettings.wakeCredential,
+        gestureStore.gesture,
+    ) { runMode, (screenSaver, anyRuleUsesSaver), unlockType, credential, gesture ->
+        HealthSettings(runMode == RunMode.BACKGROUND, screenSaver, anyRuleUsesSaver, unlockType, credential, gesture != null)
+    }
+
+    private val health: Flow<HealthState> = combine(
+        permissionGateway.state,
+        permissionGateway.systemPermissions,
+        combine(exactAlarmAllowed, deviceSecure, ::Pair),
+        healthSettings,
+    ) { access, system, (exact, secure), settings ->
+        val snapshot = ScheduleHealthSnapshot(
+            backendGranted = access.isGranted(access.configuredBackend),
+            backendAvailable = access.isAvailable(access.configuredBackend),
+            batteryWhitelist = system.batteryWhitelist,
+            exactAlarmAllowed = exact,
+            notification = system.notification,
+            overlayGranted = system.overlay,
+            overlayNeeded = ScheduleHealthLogic.overlayNeeded(
+                settings.backgroundMode,
+                settings.screenSaverEnabled,
+                settings.anyRuleUsesScreenSaver,
+            ),
+            wakeCredentialMissing = ScheduleHealthLogic.wakeCredentialMissing(
+                unlockType = settings.wakeUnlockType,
+                deviceSecure = secure,
+                pin = settings.wakeCredential,
+                hasGesture = settings.hasGesture,
+            ),
+        )
+        HealthState(
+            issues = ScheduleHealthLogic.failingIssues(snapshot),
+            wizard = ScheduleHealthLogic.wizardItems(snapshot),
+            backend = access.configuredBackend,
+        )
+    }
+
+    private val healthWithWizard: Flow<HealthState> = combine(
+        health,
+        wizardRequested,
+        autoStartPrompt,
+    ) { state, requested, autoStart ->
+        val wizard = if (requested) state.wizard else emptyList()
+        // 排在权限引导之后：先把能检测的补齐，最后才是这项查不到状态的
+        state.copy(wizard = wizard, autoStart = autoStart.takeIf { wizard.isEmpty() })
+    }
 
     private val configurations: Flow<ConfigurationSnapshot> = configurationStore.data
         .map { config ->
@@ -54,7 +149,8 @@ class ScheduleViewModel(
         exactAlarmAllowed,
         loadedLog,
         configurations,
-    ) { strategies, exact, log, configs ->
+        healthWithWizard,
+    ) { strategies, exact, log, configs, health ->
         ScheduleUiState(
             rows = strategies.map { strategy ->
                 val missing = configs.options.none { it.id == strategy.runConfigurationId }
@@ -73,7 +169,15 @@ class ScheduleViewModel(
             exactAlarmAllowed = exact,
             exactAlarmConfigurable = alarms.hasExactAlarmToggle(),
             triggerLog = log,
+            healthIssues = health.issues,
+            backend = health.backend,
+            setupWizard = health.wizard,
+            autoStartPrompt = health.autoStart,
         )
+    }.combine(
+        combine(appSettings.runMode, appSettings.closeAppAfterTask, ::Pair),
+    ) { state, (runMode, globalCloseApp) ->
+        state.copy(runMode = runMode, globalCloseAppAfterTask = globalCloseApp)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -103,9 +207,8 @@ class ScheduleViewModel(
                 if (!intent.strategy.isValid) return
                 val existing = store.findById(intent.strategy.id)
                 if (existing == null) store.add(intent.strategy) else store.update(intent.strategy)
-                // 规则变了旧闹钟就不作数了，先撤后立
-                alarms.cancel(intent.strategy.id)
-                if (intent.strategy.enabled) alarms.scheduleNext(intent.strategy)
+                // 规则变了旧闹钟就不作数了，先撤后立；挂着的重试留着
+                alarms.replace(intent.strategy)
             }
 
             is ScheduleIntent.Delete -> {
@@ -114,11 +217,9 @@ class ScheduleViewModel(
             }
 
             is ScheduleIntent.SetEnabled -> {
-                store.setEnabled(intent.strategyId, intent.enabled)
+                val written = store.setEnabled(intent.strategyId, intent.enabled)
                 alarms.cancel(intent.strategyId)
-                if (intent.enabled) {
-                    store.findById(intent.strategyId)?.let { alarms.scheduleNext(it) }
-                }
+                if (written?.enabled == true) alarms.scheduleNext(written)
             }
 
             ScheduleIntent.LoadTriggerLog -> loadedLog.value = triggerLog.readAll()
@@ -134,8 +235,31 @@ class ScheduleViewModel(
             ScheduleIntent.RequestExactAlarmPermission ->
                 effectChannel.send(ScheduleEffect.RequestExactAlarmPermission)
 
-            ScheduleIntent.RefreshExactAlarmPermission ->
+            ScheduleIntent.RefreshEnvironment -> {
                 exactAlarmAllowed.value = alarms.canScheduleExact()
+                deviceSecure.value = readDeviceSecure()
+            }
+
+            ScheduleIntent.RequestSetupWizard -> viewModelScope.launch {
+                // 当下就没有要引导的就不挂标记：否则日后哪项权限掉了，弹窗会凭空冒出来
+                if (health.first().wizard.isNotEmpty()) wizardRequested.value = true
+                // 自启动查不到开没开，只能在刚配好规则这个时机问一句；用户说过不再提醒就不问
+                autoStartPrompt.value = withContext(MaaDispatchers.IO) {
+                    if (AutoStartHelper.isNeverRemind(autoStartPrefs)) null
+                    else AutoStartHelper.resolveTarget(appContext)
+                }
+            }
+
+            ScheduleIntent.DismissSetupWizard -> wizardRequested.value = false
+
+            is ScheduleIntent.DismissAutoStartPrompt -> {
+                autoStartPrompt.value = null
+                if (intent.neverRemind) {
+                    withContext(MaaDispatchers.IO) { AutoStartHelper.markNeverRemind(autoStartPrefs) }
+                }
+            }
         }
     }
+
+    private fun readDeviceSecure(): Boolean = keyguard?.isDeviceSecure == true
 }

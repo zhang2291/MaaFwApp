@@ -44,6 +44,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.theme.MaaDesignTokens
 import com.aliothmoon.maafw.theme.MaaTheme
+import com.aliothmoon.maafw.theme.OpaqueTheme
 
 private const val SheetEnterMs = 100
 private const val SheetScrimAlpha = 0.4f
@@ -70,62 +71,64 @@ fun MaaModalSheet(
     val progress = remember { Animatable(0f) }
     LaunchedEffect(Unit) { progress.animateTo(1f, tween(SheetEnterMs, easing = FastOutSlowInEasing)) }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        Box(Modifier.fillMaxSize()) {
-            // 遮罩：alpha 读在 drawBehind，只重绘不重组；点空白处关
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .drawBehind { drawRect(Color.Black, alpha = SheetScrimAlpha * progress.value) }
-                    .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) },
-            )
-            // 抽屉：translationY 读在 graphicsLayer，只重铺层不重组
-            // 顶角走风格 large（DEFAULT 12 / Semi modal 12；不用静态 pill，否则 Semi 主题顶角过圆）
-            val topRadius = MaaTheme.style.radii.large
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .fillMaxHeight(MaaDesignTokens.Sheet.heightFraction)
-                    .graphicsLayer { translationY = (1f - progress.value) * sheetHeightPx },
-                shape = RoundedCornerShape(topStart = topRadius, topEnd = topRadius),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    width = MaaDesignTokens.Separator.thickness,
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                ),
-            ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp, bottom = 2.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
+    OpaqueTheme {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                // 遮罩：alpha 读在 drawBehind，只重绘不重组；点空白处关
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .drawBehind { drawRect(Color.Black, alpha = SheetScrimAlpha * progress.value) }
+                        .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) },
+                )
+                // 抽屉：translationY 读在 graphicsLayer，只重铺层不重组
+                // 顶角走风格 large（DEFAULT 12 / Semi modal 12；不用静态 pill，否则 Semi 主题顶角过圆）
+                val topRadius = MaaTheme.style.radii.large
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .fillMaxHeight(MaaDesignTokens.Sheet.heightFraction)
+                        .graphicsLayer { translationY = (1f - progress.value) * sheetHeightPx },
+                    shape = RoundedCornerShape(topStart = topRadius, topEnd = topRadius),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(
+                        width = MaaDesignTokens.Separator.thickness,
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                    ),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
                         Box(
                             modifier = Modifier
-                                .width(36.dp)
-                                .height(4.dp)
-                                .background(
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f),
-                                    CircleShape,
-                                ),
+                                .fillMaxWidth()
+                                .padding(top = 10.dp, bottom = 2.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(36.dp)
+                                    .height(4.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f),
+                                        CircleShape,
+                                    ),
+                            )
+                        }
+                        content(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                // 另开的窗口，主窗口根部那层空白失焦的命中树够不到这里
+                                .clearFocusOnBlankTap()
+                                .padding(horizontal = MaaDesignTokens.Spacing.lg)
+                                .padding(top = MaaDesignTokens.Spacing.xs)
+                                .navigationBarsPadding()
+                                .imePadding(),
                         )
                     }
-                    content(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            // 另开的窗口，主窗口根部那层空白失焦的命中树够不到这里
-                            .clearFocusOnBlankTap()
-                            .padding(horizontal = MaaDesignTokens.Spacing.lg)
-                            .padding(top = MaaDesignTokens.Spacing.xs)
-                            .navigationBarsPadding()
-                            .imePadding(),
-                    )
                 }
             }
         }

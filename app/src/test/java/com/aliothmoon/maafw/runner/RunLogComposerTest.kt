@@ -27,11 +27,87 @@ class RunLogComposerTest {
     @Test
     fun `task messages become sentences with the running task name`() {
         assertEquals(
-            RunLogEntry(1, 0, RunLogKind.Info, UiText.Resource(R.string.run_log_task_starting, listOf("启动应用"))),
+            RunLogEntry(
+                1,
+                0,
+                RunLogKind.Info,
+                UiText.Resource(R.string.run_log_task_starting, listOf("启动应用")),
+                task = RunLogTaskMark(RunLogTaskEdge.Start, "启动应用"),
+            ),
             callback("Tasker.Task.Starting", """{"entry":"Start"}"""),
         )
         assertEquals(RunLogKind.Success, callback("Tasker.Task.Succeeded")?.kind)
         assertEquals(RunLogKind.Error, callback("Tasker.Task.Failed")?.kind)
+    }
+
+    /** 任务起止三句带上标记，屏上与历史详情靠它分组；名字与正文用同一个展示名 */
+    @Test
+    fun `task start and end lines carry a task mark`() {
+        assertEquals(
+            RunLogTaskMark(RunLogTaskEdge.Start, "启动应用"),
+            callback("Tasker.Task.Starting", """{"entry":"Start"}""")?.task,
+        )
+        assertEquals(
+            RunLogTaskMark(RunLogTaskEdge.Succeeded, "启动应用"),
+            callback("Tasker.Task.Succeeded", """{"entry":"Start"}""")?.task,
+        )
+        callback("Tasker.Task.Starting", """{"entry":"Start"}""")
+        assertEquals(
+            RunLogTaskMark(RunLogTaskEdge.Failed, "启动应用"),
+            callback("Tasker.Task.Failed", """{"entry":"Start"}""")?.task,
+        )
+    }
+
+    /** 拿不到展示名时标记里的名字与正文一起退回 entry */
+    @Test
+    fun `the task mark falls back to the pipeline entry like the text`() {
+        val entry = RunLogComposer().compose(
+            RunnerEvent.Callback("Tasker.Task.Starting", """{"entry":"Start"}"""),
+            1,
+            0,
+            RunLogContext(),
+        )
+        assertEquals(RunLogTaskMark(RunLogTaskEdge.Start, "Start"), entry?.task)
+    }
+
+    @Test
+    fun `lines other than task start and end carry no mark`() {
+        assertNull(compose(RunnerEvent.Log("hello"))?.task)
+        assertNull(callback("Controller.Action.Succeeded", """{"action":"Connect"}""")?.task)
+        assertNull(compose(agentLine("print"))?.task)
+    }
+
+    /** 对齐 MAA 的完成日志：带上本任务的用时 */
+    @Test
+    fun `task finish lines carry the elapsed time`() {
+        compose(RunnerEvent.Callback("Tasker.Task.Starting", """{"entry":"Start"}"""), atMillis = 1_000)
+        val done = compose(RunnerEvent.Callback("Tasker.Task.Succeeded", """{"entry":"Start"}"""), atMillis = 66_000)
+
+        assertEquals(
+            UiText.Resource(
+                R.string.run_log_task_elapsed,
+                listOf(
+                    UiText.Resource(R.string.run_log_task_succeeded, listOf("启动应用")),
+                    UiText.Resource(R.string.run_log_elapsed_ms, listOf(1L, 5L)),
+                ),
+            ),
+            done?.text,
+        )
+    }
+
+    /** 中途接上的日志没见到开始，宁可不带也不瞎算 */
+    @Test
+    fun `a finish without its start carries no elapsed time`() {
+        assertEquals(
+            UiText.Resource(R.string.run_log_task_failed, listOf("启动应用")),
+            callback("Tasker.Task.Failed")?.text,
+        )
+    }
+
+    @Test
+    fun `elapsed time picks the largest unit it needs`() {
+        assertEquals(UiText.Resource(R.string.run_log_elapsed_s, listOf(59L)), elapsedText(59_999))
+        assertEquals(UiText.Resource(R.string.run_log_elapsed_hms, listOf(1L, 0L, 1L)), elapsedText(3_601_000))
     }
 
     /** 拿不到当前任务名就退回 PI 的 entry，宁可显示内部名也不显示空 */
@@ -46,6 +122,30 @@ class RunLogComposerTest {
         assertEquals(UiText.Resource(R.string.run_log_task_starting, listOf("Start")), entry?.text)
     }
 
+    /** 进度行的任务名走 PI 本地化后的展示名，不露内部 name */
+    @Test
+    fun `progress uses the localized task label`() {
+        val labeled = RunLogComposer().compose(
+            RunnerEvent.Progress("VisitFriends", 1, 12),
+            1,
+            0,
+            RunLogContext(currentTaskName = "🤝拜访好友"),
+        )
+        assertEquals(UiText.Verbatim("🤝拜访好友 1/12"), labeled?.text)
+        // 拿不到展示名时退回内部名，宁可显示内部名也不显示空
+        val bare = RunLogComposer().compose(RunnerEvent.Progress("VisitFriends", 1, 12), 1, 0, RunLogContext())
+        assertEquals(UiText.Verbatim("VisitFriends 1/12"), bare?.text)
+    }
+
+    /** 停止标记是框架自己投的空任务，不能套上当前任务名多出一对「开始 / 完成」 */
+    @Test
+    fun `the framework stop mark task is not reported`() {
+        assertEquals(RunLogKind.Success, callback("Tasker.Task.Succeeded", """{"entry":"AutoCollectSchedule"}""")?.kind)
+        assertNull(callback("Tasker.Task.Starting", """{"entry":"MaaTaskerPostStop"}"""))
+        assertNull(callback("Tasker.Task.Succeeded", """{"entry":"MaaTaskerPostStop"}"""))
+        assertNull(callback("Tasker.Task.Failed", """{"entry":"MaaTaskerPostStop"}"""))
+    }
+
     @Test
     fun `only the connect action is spelled out`() {
         assertEquals(
@@ -57,10 +157,7 @@ class RunLogComposerTest {
             callback("Controller.Action.Succeeded", """{"action":"Connect"}""")?.kind,
         )
         // 截图每帧都来，讲出来就是刷屏
-        assertEquals(
-            RunLogKind.Verbose,
-            callback("Controller.Action.Succeeded", """{"action":"Screencap"}""")?.kind,
-        )
+        assertNull(callback("Controller.Action.Succeeded", """{"action":"Screencap"}"""))
     }
 
     /** 资源多路径逐条发同样的通知，合成后连着重复只留第一条 */
@@ -73,18 +170,53 @@ class RunLogComposerTest {
         assertNull(callback("Resource.Loading.Succeeded", """{"path":"/b"}"""))
     }
 
-    /** MXU 把节点消息直接丢掉；这里降级留着，「全部」档可见 */
+    /**
+     * 实际是每个路径一对「开始 / 成功」交替着来，连续去重拦不住
+     *
+     * 知道本轮几个路径时只讲第一个的开始、最后一个的成功；失败照讲
+     */
     @Test
-    fun `node messages stay raw and keep their details`() {
-        val entry = callback("Node.Recognition.Failed", """{"name":"NodeA"}""")
-        assertEquals(RunLogKind.Verbose, entry?.kind)
-        assertEquals(UiText.Verbatim("Node.Recognition.Failed"), entry?.text)
-        assertEquals("""{"name":"NodeA"}""", entry?.detail)
+    fun `interleaved per-path resource notifications report once for the whole load`() {
+        val threePaths = context.copy(resourceBundleCount = 3)
+        fun resource(message: String, path: String) =
+            composer.compose(RunnerEvent.Callback(message, """{"path":"$path"}"""), ++nextId, clock, threePaths)
+
+        val lines = listOf("/a", "/b", "/c").flatMap { path ->
+            listOf(
+                resource("Resource.Loading.Starting", path),
+                resource("Resource.Loading.Succeeded", path),
+            )
+        }.filterNotNull()
+        assertEquals(
+            listOf(
+                UiText.Resource(R.string.run_log_resource_loading, listOf("官服")),
+                UiText.Resource(R.string.run_log_resource_loaded, listOf("官服")),
+            ),
+            lines.map { it.text },
+        )
+
+        composer.reset()
+        assertEquals(RunLogKind.Info, resource("Resource.Loading.Starting", "/a")?.kind)
+        assertEquals(RunLogKind.Error, resource("Resource.Loading.Failed", "/a")?.kind)
+    }
+
+    /** 与 MXU 一致：节点消息一秒几十条、只有事件名谁也看不懂，全份在 maa.log */
+    @Test
+    fun `node messages are dropped`() {
+        assertNull(callback("Node.Recognition.Failed", """{"name":"NodeA"}"""))
     }
 
     @Test
-    fun `unknown messages are kept raw rather than dropped`() {
-        assertEquals(RunLogKind.Verbose, callback("Something.Brand.New")?.kind)
+    fun `unknown messages are dropped`() {
+        assertNull(callback("Something.Brand.New"))
+    }
+
+    /** 丢掉的回调不参与去重：夹在两条相同合成行之间也不会让后一条露出来 */
+    @Test
+    fun `dropped callbacks do not break dedup`() {
+        assertEquals(RunLogKind.Info, callback("Resource.Loading.Starting", """{"path":"/a"}""")?.kind)
+        assertNull(callback("Node.Action.Starting", """{"name":"A"}"""))
+        assertNull(callback("Resource.Loading.Starting", """{"path":"/b"}"""))
     }
 
     /**
@@ -146,6 +278,35 @@ class RunLogComposerTest {
         assertEquals(false, compose(agentLine("err", fromStderr = true))!!.isEssential)
     }
 
+    /** go-service 拿不到 Context 时往 stdout 打 HTML 警告：按 focus 渲染、进关键档 */
+    @Test
+    fun `html an agent prints for the user is shown like a focus`() {
+        val warning = """<span style="color: #ff0000;">🚨 警告：分辨率不符合要求！🚨</span> <br/>任务已强制停止"""
+        val entry = compose(agentLine(warning))!!
+        assertEquals(RunLogKind.Focus, entry.kind)
+        assertEquals(UiText.Verbatim(warning), entry.text)
+        assertEquals(true, entry.isEssential)
+    }
+
+    /** 它往往正是这一轮停下来的原因，刷屏期也不能被吞 */
+    @Test
+    fun `html for the user is not swallowed by an agent flood`() {
+        repeat(AGENT_THRESHOLD) { index -> compose(agentLine("line $index"), 0) }
+        assertNull(compose(agentLine("still flooding"), 0))
+        assertEquals(RunLogKind.Focus, compose(agentLine("<b>stopped</b>"), 0)?.kind)
+    }
+
+    /** 终端日志与代码里的尖括号不算：带 ANSI 转义的、C++ 模板参数、traceback 的 `<module>` */
+    @Test
+    fun `angle brackets in logs are not mistaken for html`() {
+        assertEquals(RunLogKind.Agent, compose(agentLine("\u001B[31m<span>colored log</span>\u001B[0m"))?.kind)
+        assertEquals(RunLogKind.Agent, compose(agentLine("std::vector<int> size=3"))?.kind)
+        assertEquals(
+            RunLogKind.AgentError,
+            compose(agentLine("""  File "agent/main.py", line 1, in <module>""", fromStderr = true))?.kind,
+        )
+    }
+
     /** 编排层的 connect 成功是关键档，跟设备连接同一档；child 自己的 stderr 仍不是 */
     @Test
     fun `agent connect is an essential success line using the exec basename`() {
@@ -161,6 +322,70 @@ class RunLogComposerTest {
         assertEquals(
             UiText.Resource(R.string.run_log_agent_connected, listOf("libcpp-algo.so")),
             entry?.text,
+        )
+    }
+
+    /** 配方写了 name 就显示它，空白视同没写 */
+    @Test
+    fun `agent connect prefers the profile name over the exec basename`() {
+        val exec = "/data/app/~~x/lib/arm64/libcpp-algo.so"
+        assertEquals(
+            UiText.Resource(R.string.run_log_agent_connected, listOf("cpp-algo")),
+            compose(RunnerEvent.AgentConnected(index = 1, total = 2, exec = exec, name = "cpp-algo"))?.text,
+        )
+        assertEquals(
+            UiText.Resource(R.string.run_log_agent_connected, listOf("libcpp-algo.so")),
+            compose(RunnerEvent.AgentConnected(index = 1, total = 2, exec = exec, name = " "))?.text,
+        )
+    }
+
+    /** 被信号杀死的显示信号名，自己退出的显示退出码；都进关键档 */
+    @Test
+    fun `agent exit is an essential error line`() {
+        val exec = "/data/app/~~x/lib/arm64/libcpp-algo.so"
+        val signaled = compose(RunnerEvent.AgentExited(index = 1, exec = exec, exitCode = 139, name = "cpp-algo"))
+        assertEquals(RunLogKind.Error, signaled?.kind)
+        assertEquals(true, signaled?.isEssential)
+        assertEquals(
+            UiText.Resource(R.string.run_log_agent_exited_signal, listOf("cpp-algo", "SIGSEGV")),
+            signaled?.text,
+        )
+        assertEquals(
+            UiText.Resource(R.string.run_log_agent_exited_code, listOf("libcpp-algo.so", 1)),
+            compose(RunnerEvent.AgentExited(index = 1, exec = exec, exitCode = 1))?.text,
+        )
+    }
+
+    @Test
+    fun `agent exit names the saved crash report`() {
+        val entry = compose(
+            RunnerEvent.AgentExited(
+                index = 0,
+                exec = "/x/libgo-service.so",
+                exitCode = 134,
+                crashReport = "agent_20261002_222045_24507.txt",
+            ),
+        )
+        assertEquals(
+            UiText.Resource(
+                R.string.run_log_agent_crash_report,
+                listOf(
+                    UiText.Resource(R.string.run_log_agent_exited_signal, listOf("libgo-service.so", "SIGABRT")),
+                    "agent_20261002_222045_24507.txt",
+                ),
+            ),
+            entry?.text,
+        )
+    }
+
+    /** traceback 一大段刚把滑窗打满，紧跟着的「已退出」不能被一起吞掉 */
+    @Test
+    fun `agent exit is shown even while agent output is flooding`() {
+        repeat(AGENT_THRESHOLD) { compose(agentLine("trace $it", fromStderr = true), 0) }
+        assertNull(compose(agentLine("more", fromStderr = true), 0))
+        assertEquals(
+            RunLogKind.Error,
+            compose(RunnerEvent.AgentExited(index = 0, exec = "/x/libgo-service.so", exitCode = 134), 0)?.kind,
         )
     }
 
@@ -182,7 +407,24 @@ class RunLogComposerTest {
         assertEquals(3, RunnerEvent.AgentOutput("a\nb\nc", fromStderr = false).lineCount)
     }
 
+    /** 停在「进度」档时点开异常退出那一行就能看见退出前的 stderr 尾巴（剥掉 ANSI），连上或消费后清空 */
+    @Test
+    fun `agent exit carries recent stderr tail in detail even after flood suppression`() {
+        repeat(AGENT_THRESHOLD + 5) { index ->
+            compose(agentLine("\u001B[31merr $index\u001B[0m", fromStderr = true), 0)
+        }
+        val exited = compose(RunnerEvent.AgentExited(index = 0, exec = "/x/libgo-service.so", exitCode = 1, name = "go-service"), 0)!!
+        val lines = exited.detail!!.lines()
+        assertEquals(AGENT_EXIT_STDERR_LINES, lines.size)
+        assertEquals("err ${AGENT_THRESHOLD + 4}", lines.last())
+
+        // 已经挂给这一个 agent 了，后一个没打 stderr 的退出不借用前一个的现场
+        val second = compose(RunnerEvent.AgentExited(index = 1, exec = "/x/libcpp-algo.so", exitCode = 1, name = "cpp-algo"), 0)!!
+        assertNull(second.detail)
+    }
+
     private companion object {
+        const val AGENT_EXIT_STDERR_LINES = 20
         const val AGENT_THRESHOLD = 15
         const val AGENT_WINDOW_MS = 2_000L
     }

@@ -25,7 +25,29 @@ interface AgentSession : AutoCloseable {
     val executable: String
 
     fun isAlive(): Boolean
+
+    /** 接下来的退出是我们要它退的（Disconnect 握手），不按意外退出上报；[close] 自带这一步 */
+    fun expectExit()
+
+    /** 把按窗口攒着、还没交出去的输出立刻交出去 */
+    fun flushOutput() {}
+
+    /** 已观测到 `!isAlive()` 时，等退出监听线程抽完管道并发完 `onExit`，再调 [close] 才不会截断现场 */
+    fun awaitExitReport() {}
 }
+
+/**
+ * child 没被要求退出却退了
+ *
+ * [exitCode] 是 `Process.waitFor` 的原值，被信号杀死时为 128 + 信号号；
+ * [crashReport] 是落在 `log/crash/` 下的现场文件名，没捞到为 null
+ */
+data class AgentExit(
+    val index: Int,
+    val executable: String,
+    val exitCode: Int,
+    val crashReport: String? = null,
+)
 
 interface AgentHost {
     /** @throws AgentLaunchException 运行时缺失、序号越界、或 exec 失败 */
@@ -38,5 +60,5 @@ class AgentLaunchException(message: String, cause: Throwable? = null) : Exceptio
 /** 显式关闭 agent 支持；生产路径不用，留给不带运行时的构建与测试 */
 object NoAgentHost : AgentHost {
     override fun launch(request: AgentLaunchRequest): Nothing =
-        throw AgentLaunchException("本包未带 agent 运行时，无法拉起 ${request.agent.childExec}")
+        throw AgentLaunchException("no agent runtime bundled, cannot launch ${request.agent.childExec}")
 }

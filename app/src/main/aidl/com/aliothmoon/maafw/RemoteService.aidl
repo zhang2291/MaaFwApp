@@ -3,6 +3,7 @@ package com.aliothmoon.maafw;
 import android.view.Surface;
 import com.aliothmoon.maafw.ITouchEventCallback;
 import com.aliothmoon.maafw.IMaaRunnerCallback;
+import com.aliothmoon.maafw.ITextInputSink;
 
 /**
  * 特权进程的服务面（docs/privileged-runtime.md §6）
@@ -59,7 +60,8 @@ interface RemoteService {
     boolean clearForcedDisplaySize() = 19;
 
     // ── 预览 ──
-    void setMonitorSurface(in Surface surface) = 20;
+    // 主线程不等远端，同一 binder 上的 oneway 按序送达；后补的 oneway，旧进程多写的 reply 被丢弃，线格式兼容
+    oneway void setMonitorSurface(in Surface surface) = 20;
 
     oneway void setTouchCallback(ITouchEventCallback callback) = 21;
 
@@ -103,6 +105,12 @@ interface RemoteService {
     /** MaaFramework 版本；未加载返回 null */
     String maaVersion() = 54;
 
+    /**
+     * MaaGlobalOption_SaveOnError：节点出错时把现场截图落到 logDir/on_error
+     * app 每轮 setup 后现读设置再调；框架核心默认 false，不设就永远不存
+     */
+    boolean setSaveOnError(boolean enabled) = 55;
+
     /** 看门狗状态：0=IDLE / 1=WATCHING / 2=APP_DIED（目标 app 是否仍在虚拟屏上） */
     int watchdogState() = 60;
 
@@ -138,4 +146,72 @@ interface RemoteService {
      * 走文件不回传字节：一张 720p PNG 几百 KB，binder 事务缓冲总共才 1MB
      */
     boolean saveCachedImage(String path) = 75;
+
+    /** 把虚拟屏帧缓冲的当前画面存成 PNG 到 [path]；不经 controller，没在跑任务也能截，帧缓冲为空返回 false */
+    boolean saveDisplayFrame(String path) = 85;
+
+    // ── 诊断 ──
+
+    /** 任意包的进程退出记录（跨包要 DUMP，shell 自带），JSON 数组，元素是 ProcessExitRecord */
+    String getProcessExitRecords(String packageName, long sinceMs, int maxNum) = 86;
+
+    /** 替被杀的上一个特权进程翻系统日志：只留提到它 pid 或进程名前缀的行 */
+    String dumpSystemLog(long sinceMs, long untilMs, int pid, String processPrefix) = 87;
+
+    /** 后台虚拟屏的 flag 档位，0 为完整权限，大于 0 是兼容档，没建屏返回 -1 */
+    int getVirtualDisplayFlagTier() = 88;
+
+    /** 显示调用卡死时取线程栈：只留在处理 binder 调用或等锁的线程，带 native 采集收尾停在哪一步；不能加锁 */
+    String dumpThreads() = 89;
+
+    /** 同 setDisplayPower，但等做完并回结果：17 号是 oneway，改不了签名 */
+    boolean setDisplayPowerSync(boolean on) = 90;
+
+    /**
+     * 最近一次唤醒解锁（含自测）的步骤与耗时，不含 PIN 与轨迹
+     * sinceElapsedMs 为 App 发起解锁时的 elapsedRealtime，更早开始的返回空串
+     */
+    String getLastWakeTrace(long sinceElapsedMs) = 91;
+
+    /** 指定屏上可见任务的包名，供定时的应用黑名单判定；判不出返回 null */
+    List<String> getVisiblePackages(int displayId) = 92;
+
+    /** 当前帧编码成 JPEG 直接回传（长边缩到 1280）；无帧或失败返回 null。完成推送附图用 */
+    byte[] captureFrameJpeg(int quality) = 93;
+
+    /** 后台虚拟屏上的目标游戏帧率；未监控返回 -1 */
+    float getGameFps() = 76;
+    /** app 每轮开始前注册；InputText 里按键打不出来的文本经它交给无障碍写入 */
+    oneway void setTextInputSink(ITextInputSink sink) = 77;
+
+    // ── 解锁手势（docs/scheduled-triggers.md）──
+    // 录制整段在特权进程里跑：要锁屏、读 /dev/input 原始触摸，app 侧那时多半已被挂起
+
+    /** 开始录制：锁屏息屏 → 亮屏 → 等用户解锁一次；立即返回，结果靠轮询取 */
+    oneway void startGestureRecord(int timeoutMs) = 78;
+
+    /** 录制状态快照，GestureRecordResult 的 JSON；终态被读走一次后回到 IDLE */
+    String pollGestureRecord() = 79;
+
+    oneway void cancelGestureRecord() = 80;
+
+    /** 按录好的手势解锁；gestureJson 是 UnlockGesture 的 JSON */
+    int unlockWithGesture(String gestureJson) = 81;
+
+    /** 设置页自测：先上锁息屏再按手势解一次 */
+    int testUnlockGesture(String gestureJson) = 82;
+
+    // ── 系统显示设置 ──
+
+    /** 荣耀「智能分辨率」是否开着（global low_resolution_switch）；开着时后台模式识别会出错 */
+    boolean isSmartResolutionEnabled() = 83;
+
+    // ── 运行通知 ──
+
+    /**
+     * 断开 / 恢复某个包的联网；只认 com.xiaomi.xmsf，别的包一律拒绝
+     *
+     * 超级岛的云端鉴权断网即放行，运行通知选「超级岛」时在进度通知期间断开它
+     */
+    boolean setPackageNetworkingEnabled(String packageName, boolean enabled) = 84;
 }

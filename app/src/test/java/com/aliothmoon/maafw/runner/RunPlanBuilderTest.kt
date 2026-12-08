@@ -3,11 +3,14 @@ package com.aliothmoon.maafw.runner
 import com.aliothmoon.maafw.config.ConfigurationResolver
 import com.aliothmoon.maafw.domain.AgentDefinition
 import com.aliothmoon.maafw.domain.ConfiguredTask
+import com.aliothmoon.maafw.domain.ControllerDefinition
+import com.aliothmoon.maafw.domain.OptionCaseDefinition
 import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.i18n.isResource
 import com.aliothmoon.maafw.domain.OptionDefinition
 import com.aliothmoon.maafw.domain.OptionValue
 import com.aliothmoon.maafw.domain.ProjectDefinition
+import com.aliothmoon.maafw.domain.ResourceDefinition
 import com.aliothmoon.maafw.domain.RunConfiguration
 import com.aliothmoon.maafw.domain.RunConfigurationId
 import com.aliothmoon.maafw.domain.UserConfiguration
@@ -40,11 +43,11 @@ class RunPlanBuilderTest {
         }
     }
 
-    private fun configWith(vararg tasks: ConfiguredTask): UserConfiguration {
+    private fun configWith(vararg tasks: ConfiguredTask, resource: String = "官服"): UserConfiguration {
         val id = RunConfigurationId("test")
         return UserConfiguration(
             initialized = true,
-            activeResourceName = "官服",
+            activeResourceName = resource,
             configurations = listOf(RunConfiguration(id, "测试", tasks.toList())),
             activeConfigurationId = id,
         )
@@ -104,6 +107,59 @@ class RunPlanBuilderTest {
         )
         assertTrue("应编译成功: $result", result is RunPlanResult.Success)
         assertTrue((result as RunPlanResult.Success).plan.agents.isEmpty())
+    }
+
+    @Test
+    fun `引用被跳过的 option 不阻断编译`() {
+        val withHotkey = definition.copy(
+            tasks = definition.tasks.map {
+                if (it.name == "启动游戏") it.copy(optionNames = it.optionNames + "Keymap") else it
+            },
+            skippedOptionNames = setOf("Keymap"),
+        )
+        val result = RunPlanBuilder.build(withHotkey, configWith(ConfiguredTask("启动游戏")))
+        assertTrue("应编译成功: $result", result is RunPlanResult.Success)
+    }
+
+    @Test
+    fun `项目里已不存在的启用任务被跳过`() {
+        val result = RunPlanBuilder.build(
+            definition,
+            configWith(ConfiguredTask("已删除的任务"), ConfiguredTask("启动游戏")),
+        )
+        assertTrue("应编译成功: $result", result is RunPlanResult.Success)
+        val plan = (result as RunPlanResult.Success).plan
+        assertEquals(listOf("启动游戏"), plan.tasks.map { it.taskName })
+        val skipped = plan.skippedTasks.single()
+        assertEquals("已删除的任务", skipped.label)
+        assertTrue(skipped.reason.isResource(R.string.task_unavailable_missing))
+    }
+
+    @Test
+    fun `只剩已不存在的任务映射为 NoExecutableTasks`() {
+        val result = RunPlanBuilder.build(definition, configWith(ConfiguredTask("已删除的任务")))
+        assertTrue(result is RunPlanResult.NoExecutableTasks)
+    }
+
+    /** 起点之前的不跑也不算跳过；起点之后没勾选的照旧不跑 */
+    @Test
+    fun `从此处运行只编起点及其后的已勾选任务`() {
+        val first = ConfiguredTask("启动游戏")
+        val start = ConfiguredTask("切换账号")
+        val config = configWith(first, start, ConfiguredTask("常规作战", enabled = false), ConfiguredTask("启动游戏"))
+
+        val result = RunPlanBuilder.build(definition, config, startFromInstanceId = start.instanceId)
+
+        assertTrue("应编译成功: $result", result is RunPlanResult.Success)
+        val plan = (result as RunPlanResult.Success).plan
+        assertEquals(listOf("切换账号", "启动游戏"), plan.tasks.map { it.taskName })
+        assertTrue(plan.skippedTasks.isEmpty())
+    }
+
+    @Test
+    fun `起点已不在配置里映射为 NoExecutableTasks`() {
+        val result = RunPlanBuilder.build(definition, configWith(ConfiguredTask("启动游戏")), startFromInstanceId = "gone")
+        assertTrue(result is RunPlanResult.NoExecutableTasks)
     }
 
     @Test
@@ -174,6 +230,28 @@ class RunPlanBuilderTest {
     }
 
     @Test
+    fun `勾着但不适用的任务带原因记进 skippedTasks，没勾的不记`() {
+        val config = configWith(
+            ConfiguredTask("切换账号", customLabel = "换号"),
+            ConfiguredTask("已删除的任务", enabled = false),
+            ConfiguredTask("启动游戏"),
+            resource = "B 服",
+        )
+        val plan = (RunPlanBuilder.build(definition, config) as RunPlanResult.Success).plan
+        val skipped = plan.skippedTasks.single()
+        assertEquals("换号", skipped.label)
+        assertEquals(
+            ConfigurationResolver.checkApplicability(
+                definition,
+                definition.task("切换账号")!!,
+                plan.controller,
+                "B 服",
+            ),
+            skipped.reason,
+        )
+    }
+
+    @Test
     fun `resolver 与 builder 对同一 Unset 语义一致`() {
         // 两边都走 effectiveDefaultCase：Resolver 亮出来的活动 case 必须与 Builder 编译进 plan 的是同一个
         val config = configWith(ConfiguredTask("常规作战", enabled = true))
@@ -222,4 +300,87 @@ class RunPlanBuilderTest {
         this["CombatStageGate"]!!.jsonObject["recognition"]!!.jsonObject["param"]!!
             .jsonObject["custom_recognition_param"]!!.jsonObject["expression"]!!.jsonPrimitive.content
     }.getOrNull()
+    /** 选中的 controller 决定追加的资源、controller option，以及哪些限定了 controller 的任务能进计划 */
+    @Test
+    fun `selected controller drives attach paths, controller options and task filtering`() {
+        val cloudPatch = JsonObject(mapOf("StartUpGame" to JsonObject(mapOf("enabled" to JsonPrimitive(true)))))
+        val withCloud = definition.copy(
+            controllers = listOf(
+                ControllerDefinition(name = "ADB", type = "Adb", attachResourcePaths = listOf("resource_adb")),
+                ControllerDefinition(
+                    name = "CloudADB",
+                    type = "Adb",
+                    attachResourcePaths = listOf("resource_adb", "resource_cloud_adb"),
+                    optionNames = listOf("CloudClient"),
+                ),
+            ),
+            options = definition.options + (
+                "CloudClient" to OptionDefinition.Select(
+                    name = "CloudClient",
+                    label = "CloudClient",
+                    description = null,
+                    cases = listOf(OptionCaseDefinition("Cloud", "Cloud", null, cloudPatch, emptyList())),
+                    defaultCase = "Cloud",
+                )
+            ),
+            // 夹具的资源与启动游戏只写了 ADB；这里放开到两个，另起一条只限 ADB 的任务
+            resources = definition.resources.map {
+                if (it.name == "官服") it.copy(controllers = it.controllers + "CloudADB") else it
+            },
+            tasks = definition.tasks.map {
+                if (it.name == "启动游戏") it.copy(controllers = listOf("ADB", "CloudADB")) else it
+            } + definition.task("启动游戏")!!.copy(name = "仅本地", controllers = listOf("ADB")),
+        )
+        val config = configWith(ConfiguredTask("启动游戏"), ConfiguredTask("仅本地"))
+            .copy(activeControllerName = "CloudADB")
+
+        val plan = (RunPlanBuilder.build(withCloud, config) as RunPlanResult.Success).plan
+        assertEquals("CloudADB", plan.controller.name)
+        assertEquals(listOf("resource_adb", "resource_cloud_adb"), plan.controller.attachResourcePaths)
+        assertEquals(listOf("启动游戏"), plan.tasks.map { it.taskName })
+        assertTrue(cloudPatch in plan.tasks.single().pipelineOverrides)
+
+        val local = (RunPlanBuilder.build(withCloud, config.copy(activeControllerName = null)) as RunPlanResult.Success).plan
+        assertEquals("ADB", local.controller.name)
+        assertEquals(listOf("启动游戏", "仅本地"), local.tasks.map { it.taskName })
+        assertTrue(local.tasks.none { cloudPatch in it.pipelineOverrides })
+    }
+
+    @Test
+    fun `resource controller filter falls back to compatible resource and rejects when none match`() {
+        val withScopedResources = definition.copy(
+            controllers = listOf(
+                ControllerDefinition(name = "ADB", type = "Adb"),
+                ControllerDefinition(name = "CloudADB", type = "Adb"),
+            ),
+            resources = listOf(
+                ResourceDefinition("官服", listOf("./base")),
+                ResourceDefinition("云专属", listOf("./cloud"), controllers = listOf("CloudADB")),
+            ),
+            tasks = definition.tasks.map {
+                if (it.name == "启动游戏") it.copy(controllers = listOf("ADB", "CloudADB")) else it
+            },
+        )
+        val cloudSelected = configWith(ConfiguredTask("启动游戏"), resource = "云专属")
+            .copy(activeControllerName = "ADB")
+        val fallbackPlan = (RunPlanBuilder.build(withScopedResources, cloudSelected) as RunPlanResult.Success).plan
+        assertEquals("官服", fallbackPlan.resource.name)
+
+        val onlyWinResources = withScopedResources.copy(
+            resources = listOf(ResourceDefinition("桌面", listOf("./win"), controllers = listOf("Win32"))),
+        )
+        assertTrue(RunPlanBuilder.build(onlyWinResources, cloudSelected) is RunPlanResult.Invalid)
+    }
+
+    @Test
+    fun `userDataDir is forwarded to agent PI_USER_DATA_DIR`() {
+        val withAgents = definition.copy(agents = listOf(AgentDefinition("python", listOf("main.py"))))
+        val result = RunPlanBuilder.build(
+            definition = withAgents,
+            config = configWith(ConfiguredTask("启动游戏")),
+            userDataDir = "/data/pi",
+        ) as RunPlanResult.Success
+        assertEquals("/data/pi", result.plan.piEnv["PI_USER_DATA_DIR"])
+        assertEquals("v2.11.0", result.plan.piEnv["PI_INTERFACE_VERSION"])
+    }
 }

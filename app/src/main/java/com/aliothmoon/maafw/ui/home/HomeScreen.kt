@@ -28,8 +28,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LinkOff
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -61,6 +59,7 @@ import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.constant.AppFiles
 import com.aliothmoon.maafw.constant.AppPaths
 import com.aliothmoon.maafw.domain.DiagnosticSeverity
+import com.aliothmoon.maafw.domain.ResolvedEnvironment
 import com.aliothmoon.maafw.gacha.GachaArchiveStore
 import com.aliothmoon.maafw.i18n.asString
 import com.aliothmoon.maafw.inventory.InventoryStore
@@ -75,6 +74,7 @@ import com.aliothmoon.maafw.session.StatusTone
 import com.aliothmoon.maafw.settings.ResourceUpdatePanelState
 import com.aliothmoon.maafw.settings.SettingsIntent
 import com.aliothmoon.maafw.settings.UpdatePanelState
+import com.aliothmoon.maafw.settings.search.SettingAnchors
 import com.aliothmoon.maafw.theme.MaaDesignTokens
 import com.aliothmoon.maafw.theme.MaaIcons
 import com.aliothmoon.maafw.theme.MaaTheme
@@ -90,6 +90,8 @@ import com.aliothmoon.maafw.ui.components.maaCardBorder
 import com.aliothmoon.maafw.ui.components.maaClickable
 import com.aliothmoon.maafw.ui.gacha.GachaStatistics
 import com.aliothmoon.maafw.ui.i18n.diagnosticsSummaryUiText
+import com.aliothmoon.maafw.ui.settings.search.SettingSearchTarget
+import com.aliothmoon.maafw.ui.settings.search.anchorRevealToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -151,9 +153,12 @@ fun HomeScreen(
                 onNavigateToTasks = onNavigateToTasks,
             )
             ToolsOverviewCard(refreshKey = state.runner.phase.isBusy, onOpenTool = onOpenTool)
-            PermissionsCard(state, onIntent)
+            SettingSearchTarget(SettingAnchors.PERMISSIONS) { PermissionsCard(state, onIntent) }
             if ((state.environment?.resourceCandidates?.size ?: 0) > 1) {
-                ResourceCard(state, onIntent)
+                SettingSearchTarget(SettingAnchors.RESOURCE) { ResourceCard(state, onIntent) }
+            }
+            state.environment?.takeIf { it.controllerCandidates.size >= 2 }?.let { environment ->
+                SettingSearchTarget(SettingAnchors.CONTROLLER) { ControllerCard(environment, state, onIntent) }
             }
             UnifiedUpdatesCard(
                 update = update,
@@ -556,7 +561,7 @@ private fun PermissionsCard(
                     color = if (allGranted) MaaTheme.palette.success.content else MaaTheme.palette.warning.content,
                 )
                 Icon(
-                    imageVector = if (permsExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    imageVector = if (permsExpanded) MaaIcons.ChevronUp else MaaIcons.ChevronDown,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(MaaDesignTokens.IconSize.md),
@@ -673,6 +678,7 @@ private fun ProjectDiagnosticsCard(state: SessionUiState) {
             }
 
             is ProjectState.Ready -> {
+                var expanded by remember { mutableStateOf(false) }
                 val errors = diagnostics.count { it.severity == DiagnosticSeverity.Error }
                 Text(
                     text = diagnosticsSummaryUiText(diagnostics.size, errors).asString(),
@@ -683,8 +689,56 @@ private fun ProjectDiagnosticsCard(state: SessionUiState) {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .maaClickable(indication = false) { expanded = !expanded }
+                        .padding(vertical = MaaDesignTokens.Spacing.xs),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (expanded) R.string.home_diagnostics_collapse else R.string.home_diagnostics_expand,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        imageVector = if (expanded) MaaIcons.ChevronUp else MaaIcons.ChevronDown,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(MaaDesignTokens.IconSize.sm),
+                    )
+                }
+                AnimatedVisibility(visible = expanded) {
+                    MaaDiagnosticList(diagnostics, showSeverity = true)
+                }
             }
         }
+    }
+}
+
+/** controller 选择：PI 声明了不止一个 Adb controller 才出，形态与 [ResourceCard] 一致 */
+@Composable
+private fun ControllerCard(
+    environment: ResolvedEnvironment,
+    state: SessionUiState,
+    onIntent: (SessionIntent) -> Unit,
+) {
+    MaaCard(
+        title = stringResource(R.string.settings_controller),
+        collapsible = true,
+        initiallyExpanded = false,
+        summary = environment.controller.label,
+        revealToken = anchorRevealToken(SettingAnchors.CONTROLLER),
+    ) {
+        MaaSingleChoiceFlow(
+            options = environment.controllerCandidates.map { it.name to it.label },
+            selected = environment.controller.name,
+            enabled = !state.configurationLocked,
+            onSelect = { onIntent(SessionIntent.SelectController(it)) },
+        )
     }
 }
 
@@ -696,6 +750,7 @@ private fun ResourceCard(state: SessionUiState, onIntent: (SessionIntent) -> Uni
         collapsible = true,
         initiallyExpanded = false,
         summary = state.environment?.resource?.label,
+        revealToken = anchorRevealToken(SettingAnchors.RESOURCE),
     ) {
         val environment = state.environment
         val candidates = environment?.resourceCandidates.orEmpty()

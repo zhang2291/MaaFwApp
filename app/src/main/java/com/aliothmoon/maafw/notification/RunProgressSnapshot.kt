@@ -14,6 +14,9 @@ data class RunProgressSnapshot(
     val progress: Int,
     val indeterminate: Boolean,
     val barColor: Int,
+    /** 超级岛分栏用：当前任务名与状态句各占一栏，[contentText] 是三者拼好的一行 */
+    val taskLabel: String? = null,
+    val statusLine: String? = null,
 )
 
 enum class RunProgressTitle {
@@ -60,6 +63,8 @@ object RunProgressSnapshots {
             },
             indeterminate = indeterminate,
             barColor = BAR_COLOR,
+            taskLabel = taskLabel,
+            statusLine = status,
         )
     }
 
@@ -85,5 +90,7 @@ object RunProgressSnapshots {
 /** 16 以下没有实时动态开关，请求会被忽略 */
 fun NotificationManager.canRequestPromotedOngoing(): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return true
+    // 三星的 One UI 没给这项开关，查询恒为 false，但请求照样生效（对齐 MaaMeow）
+    if (Build.MANUFACTURER.equals("samsung", ignoreCase = true)) return true
     return canPostPromotedNotifications()
 }

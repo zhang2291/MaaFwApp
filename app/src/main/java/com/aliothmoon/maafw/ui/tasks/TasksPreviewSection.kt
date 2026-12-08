@@ -77,6 +77,7 @@ import com.aliothmoon.maafw.ui.components.MaaPulsingDot
 import com.aliothmoon.maafw.ui.components.MaaTouchOverlay
 import com.aliothmoon.maafw.ui.components.maaClickable
 import com.aliothmoon.maafw.ui.pip.LocalIsInPip
+import kotlin.math.roundToInt
 
 /**
  * 预览面做成 movableContent：在内嵌卡片与全屏宿主之间搬家时复用同一份组合状态
@@ -92,12 +93,16 @@ internal fun rememberMovablePreview(
     resolution: DisplayResolution,
     /** 传取值而不是值：一次滑动几十个触点，在 AppRoot 那层读会把整棵树按触摸频率重组 */
     markers: () -> List<PreviewTouchMarker>,
+    fps: () -> Float?,
+    surfaceEpoch: () -> Int,
     onSurfaceCreated: () -> Unit,
     onSurfaceAvailable: (PlatformSurface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
 ): @Composable () -> Unit {
     val currentResolution by rememberUpdatedState(resolution)
     val currentMarkers by rememberUpdatedState(markers)
+    val currentFps by rememberUpdatedState(fps)
+    val currentSurfaceEpoch by rememberUpdatedState(surfaceEpoch)
     val currentCreated by rememberUpdatedState(onSurfaceCreated)
     val currentAvailable by rememberUpdatedState(onSurfaceAvailable)
     val currentDestroyed by rememberUpdatedState(onSurfaceDestroyed)
@@ -106,6 +111,7 @@ internal fun rememberMovablePreview(
         movableContentOf {
             MaaPreviewSurface(
                 resolution = currentResolution,
+                surfaceEpoch = currentSurfaceEpoch(),
                 onSurfaceCreated = { currentCreated() },
                 onSurfaceAvailable = { surface ->
                     // surfaceChanged 会重复触发，同一个 Surface 不重复跨进程上报
@@ -127,6 +133,22 @@ internal fun rememberMovablePreview(
                         resolution = currentResolution,
                         modifier = Modifier.fillMaxSize(),
                     )
+                }
+                currentFps()?.let { value ->
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.TopStart,
+                    ) {
+                        Text(
+                            text = "${value.roundToInt()} FPS",
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier
+                                .padding(6.dp)
+                                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -216,7 +238,6 @@ internal fun IdlePreviewCapsule(
 @Composable
 internal fun LivePreview(
     resolution: DisplayResolution?,
-    surfaceReady: Boolean,
     running: Boolean,
     watchdogState: WatchdogState,
     content: (@Composable () -> Unit)?,
@@ -250,10 +271,12 @@ internal fun LivePreview(
             }
             return@Box
         }
-        MaaCardSurface(modifier = cardModifier.then(boundsReporting).maaClickable(onClick = onEnterFullscreen)) {
+        MaaCardSurface(
+            modifier = cardModifier.then(boundsReporting)
+                .maaClickable(shape = MaterialTheme.shapes.medium, onClick = onEnterFullscreen),
+        ) {
             Box(Modifier.fillMaxSize()) {
                 content()
-                PreviewStatusMask(surfaceReady = surfaceReady, running = running)
                 if (onCollapse != null) {
                     CollapsePreviewPill(
                         onClick = onCollapse,
@@ -263,7 +286,7 @@ internal fun LivePreview(
                     )
                 }
                 WatchdogStatusBadge(
-                    state = watchdogState,
+                    status = resolvePreviewBadgeStatus(watchdogState, running),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(MaaDesignTokens.Spacing.sm),
@@ -301,28 +324,46 @@ private fun CollapsePreviewPill(
     }
 }
 
+internal enum class PreviewBadgeStatus {
+    RUNNING,
+    APP_STOPPED,
+    DISPLAY_DRIFT,
+    READY,
+    IDLE,
+}
+
+// 结合 running 消掉 2s 看门狗轮询滞后：刚开跑不等首拍即显示绿点，刚停下也不残留绿点或旧坏态
+internal fun resolvePreviewBadgeStatus(state: WatchdogState, running: Boolean): PreviewBadgeStatus = when {
+    !running -> if (state == WatchdogState.READY) PreviewBadgeStatus.READY else PreviewBadgeStatus.IDLE
+    state == WatchdogState.APP_DIED -> PreviewBadgeStatus.APP_STOPPED
+    state == WatchdogState.DISPLAY_DRIFT -> PreviewBadgeStatus.DISPLAY_DRIFT
+    else -> PreviewBadgeStatus.RUNNING
+}
+
 @Composable
-private fun WatchdogStatusBadge(state: WatchdogState, modifier: Modifier = Modifier) {
+private fun WatchdogStatusBadge(status: PreviewBadgeStatus, modifier: Modifier = Modifier) {
     val palette = MaaTheme.palette
-    val (dotColor, label) = when (state) {
-        WatchdogState.WATCHING ->
-            palette.success.content to stringResource(R.string.virtual_display_game_running)
-        WatchdogState.APP_DIED ->
+    val (dotColor, label) = when (status) {
+        PreviewBadgeStatus.RUNNING ->
+            palette.success.content to stringResource(R.string.virtual_display_task_running)
+        PreviewBadgeStatus.APP_STOPPED ->
             MaterialTheme.colorScheme.error to stringResource(R.string.virtual_display_game_stopped)
-        WatchdogState.DISPLAY_DRIFT ->
+        PreviewBadgeStatus.DISPLAY_DRIFT ->
             MaterialTheme.colorScheme.error to stringResource(R.string.virtual_display_app_drifted)
-        WatchdogState.IDLE ->
+        PreviewBadgeStatus.READY ->
+            Color(0xFF2196F3) to stringResource(R.string.virtual_display_ready)
+        PreviewBadgeStatus.IDLE ->
             palette.neutral.content to stringResource(R.string.virtual_display_idle)
     }
     Row(
         modifier = modifier
-            .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(MaaDesignTokens.CornerRadius.button))
+            .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(MaaDesignTokens.CornerRadius.card))
             .padding(horizontal = MaaDesignTokens.Spacing.sm, vertical = MaaDesignTokens.Spacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         MaaPulsingDot(
             color = dotColor,
-            pulse = state == WatchdogState.WATCHING,
+            pulse = status == PreviewBadgeStatus.RUNNING,
             size = MaaDesignTokens.IconSize.dotMd,
         )
         Spacer(Modifier.width(MaaDesignTokens.Spacing.xs))
@@ -369,11 +410,17 @@ internal fun FullscreenPreview(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
-            .previewTouchInput(resolution, onTouch),
+            .background(Color.Black),
         contentAlignment = Alignment.Center,
     ) {
-        content()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .previewTouchInput(resolution, onTouch),
+            contentAlignment = Alignment.Center,
+        ) {
+            content()
+        }
         IconButton(
             onClick = onExit,
             modifier = Modifier
@@ -436,14 +483,14 @@ private fun Modifier.previewTouchInput(
 }
 
 /** [offset] 已钳进虚拟屏范围；[inside] 是钳之前落没落在画面上 */
-private data class DisplayPoint(val offset: IntOffset, val inside: Boolean)
+internal data class DisplayPoint(val offset: IntOffset, val inside: Boolean)
 
 /**
  * 把手指位置换算到虚拟屏坐标
  *
  * 越界钳回边缘而不是丢掉：手指拖出画面后抬起，那条 up 也得送达，否则远端以为它还按着
  */
-private fun viewToVirtualDisplay(
+internal fun viewToVirtualDisplay(
     view: Offset,
     viewSize: IntSize,
     resolution: DisplayResolution,
@@ -454,14 +501,14 @@ private fun viewToVirtualDisplay(
     )
     val offsetX = (viewSize.width - resolution.width * scale) / 2f
     val offsetY = (viewSize.height - resolution.height * scale) / 2f
-    val vx = ((view.x - offsetX) / scale).toInt()
-    val vy = ((view.y - offsetY) / scale).toInt()
+    val vx = (view.x - offsetX) / scale
+    val vy = (view.y - offsetY) / scale
     return DisplayPoint(
         offset = IntOffset(
-            vx.coerceIn(0, resolution.width - 1),
-            vy.coerceIn(0, resolution.height - 1),
+            vx.toInt().coerceIn(0, resolution.width - 1),
+            vy.toInt().coerceIn(0, resolution.height - 1),
         ),
-        inside = vx in 0 until resolution.width && vy in 0 until resolution.height,
+        inside = vx >= 0f && vx < resolution.width && vy >= 0f && vy < resolution.height,
     )
 }
 
@@ -470,28 +517,6 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
-}
-
-/** 画面还没上来时盖一层说明，免得黑屏看着像坏了 */
-@Composable
-private fun PreviewStatusMask(surfaceReady: Boolean, running: Boolean) {
-    val text = when {
-        !surfaceReady -> stringResource(R.string.tasks_preview_waiting_surface)
-        !running -> stringResource(R.string.tasks_preview_idle)
-        else -> return
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
 }
 
 @Composable

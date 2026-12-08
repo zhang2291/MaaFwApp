@@ -20,7 +20,7 @@ class InventoryCollectionTest {
     private val empty = JsonObject(emptyMap())
     private fun task(name: String) = TaskDefinition(name, name, name, null, emptyList(), emptyList(), empty, emptyList(), emptyList(), true)
     private val definition = ProjectDefinition(
-        "demo", "1", ControllerDefinition(), listOf(ResourceDefinition("官服", listOf("resource/base"))),
+        "demo", "1", listOf(ControllerDefinition()), listOf(ResourceDefinition("官服", listOf("resource/base"))),
         listOf(task("日常"), task(InventoryRunPlanBuilder.TASK_NAME)), emptyList(), emptyMap(), templates = emptyList(),
     )
     private val config = UserConfiguration(
@@ -39,12 +39,12 @@ class InventoryCollectionTest {
 
     private class RecordingRunner : RunnerPort {
         override val state = MutableStateFlow(RunnerState())
-        override val events = emptyFlow<RunnerEvent>()
+        override val events = emptyFlow<RunnerEventEnvelope>()
         var stops = 0
         var plan: RunPlan? = null
-        override suspend fun start(plan: RunPlan): RunnerCommandResult {
+        override suspend fun start(plan: RunPlan, executionId: String): RunnerCommandResult {
             this.plan = plan
-            state.value = RunnerState(RunnerPhase.Running, ActiveExecution("execution", plan.runConfigurationId, null, 0, plan.tasks.size, emptyList()))
+            state.value = RunnerState(RunnerPhase.Running, ActiveExecution(executionId, plan.runConfigurationId, null, 0, plan.tasks.size, emptyList()))
             return RunnerCommandResult.Accepted
         }
         override suspend fun stop(): RunnerCommandResult { stops++; return RunnerCommandResult.Accepted }
@@ -54,7 +54,7 @@ class InventoryCollectionTest {
         val runner = RecordingRunner()
         val store = InMemoryUserConfigurationStore(config)
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal)
+            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() })
         assertEquals(RunLaunchResult.Started, launcher.launch(RunTrigger.Manual))
         assertEquals(listOf("日常"), runner.plan!!.tasks.map { it.taskName })
         launcher.stopInventory()
@@ -67,7 +67,7 @@ class InventoryCollectionTest {
         val runner = RecordingRunner()
         val store = InMemoryUserConfigurationStore(config)
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal)
+            runner, emptyList(), emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() })
         assertEquals(RunLaunchResult.Started, launcher.launch(RunTrigger.Manual, inventory = true))
         assertNotNull(launcher.inventoryOwner.value)
         assertTrue(launcher.launch(RunTrigger.Manual, inventory = true) is RunLaunchResult.Blocked)
@@ -85,9 +85,17 @@ class InventoryCollectionTest {
         val runner = RecordingRunner()
         val store = InMemoryUserConfigurationStore(config)
         val entered = CompletableDeferred<Unit>()
+        val precheck = object : RunPrecheck {
+            override val id = "blocking"
+            override suspend fun evaluate(ctx: RunContext): Verdict {
+                entered.complete(Unit)
+                CompletableDeferred<Verdict>().await()
+                return Verdict.Pass
+            }
+        }
         val launcher = RunLauncher(FakeProjectRepository(ProjectState.Ready(definition, emptyList())), store,
-            runner, listOf(RunPrecheck { entered.complete(Unit); CompletableDeferred<Verdict>().await() }),
-            emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal)
+            runner, listOf(precheck),
+            emptyList(), { RunMode.BACKGROUND }, backgroundScope, DiscardingRunJournal, { it.toString() })
         val starting = async { launcher.launch(RunTrigger.Manual, inventory = true) }
         entered.await()
         assertNotNull(launcher.inventoryOwner.value)

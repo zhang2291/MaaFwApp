@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -17,9 +18,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import com.aliothmoon.maafw.theme.MaaDesignTokens
 import com.aliothmoon.maafw.theme.MaaTheme
@@ -39,18 +37,22 @@ fun MaaChoiceChip(
     leading: (@Composable () -> Unit)? = null,
     role: Role? = null,
 ) {
+    // 点击修饰符在 Surface 的形状裁剪之外，按下高亮要按同一形状画，否则四角露出方块
+    val shape = RoundedCornerShape(MaaTheme.style.radii.inner)
     val interactionModifier = if (role == null) {
-        Modifier.maaClickable(enabled = enabled, onClick = onClick)
+        Modifier.maaClickable(enabled = enabled, shape = shape, onClick = onClick)
     } else {
-        Modifier
-            .semantics {
-                this.selected = selected
-                this.role = role
-            }
-            .maaClickable(enabled = enabled, onClick = onClick)
+        Modifier.selectable(
+            selected = selected,
+            enabled = enabled,
+            role = role,
+            interactionSource = null,
+            indication = MaaPressIndication(shape),
+            onClick = onClick,
+        )
     }
     Surface(
-        shape = RoundedCornerShape(MaaTheme.style.radii.inner),
+        shape = shape,
         color = if (selected) {
             MaterialTheme.colorScheme.primary
         } else {
@@ -131,6 +133,8 @@ fun <T> MaaSingleChoiceFlow(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** 逐项的前置预览（色点、图标），传给 [MaaChoiceChip] 的 leading */
+    leading: (@Composable (T) -> Unit)? = null,
 ) {
     FlowRow(
         modifier = modifier
@@ -146,6 +150,7 @@ fun <T> MaaSingleChoiceFlow(
                 enabled = enabled,
                 role = Role.RadioButton,
                 onClick = { onSelect(value) },
+                leading = leading?.let { slot -> { slot(value) } },
             )
         }
     }

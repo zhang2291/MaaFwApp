@@ -33,8 +33,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.domain.ResolvedRunConfiguration
-import com.aliothmoon.maafw.project.ProjectState
-import com.aliothmoon.maafw.runner.RunLogEntry
+import com.aliothmoon.maafw.domain.RunMode
+import com.aliothmoon.maafw.runner.RunLogSnapshot
 import com.aliothmoon.maafw.session.SessionIntent
 import com.aliothmoon.maafw.session.SessionUiState
 import com.aliothmoon.maafw.theme.MaaDesignTokens
@@ -48,13 +48,14 @@ import com.aliothmoon.maafw.ui.components.maaClickable
 @Composable
 internal fun TaskWorkspace(
     state: SessionUiState,
-    runLog: () -> List<RunLogEntry>,
+    runLog: () -> RunLogSnapshot,
     logOpen: Boolean,
     reorderMode: Boolean,
     onCloseLog: () -> Unit,
     onExitReorder: () -> Unit,
     onExportLogs: () -> Unit,
     onIntent: (SessionIntent) -> Unit,
+    backEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val locked = state.configurationLocked
@@ -135,10 +136,8 @@ internal fun TaskWorkspace(
         }
     }
 
-    if (logOpen) {
-        BackHandler { onCloseLog() }
-    } else if (effectiveReorderMode) {
-        BackHandler { onExitReorder() }
+    BackHandler(enabled = (logOpen || effectiveReorderMode) && backEnabled) {
+        if (logOpen) onCloseLog() else onExitReorder()
     }
 
     if (showAddTasks && active != null) {
@@ -162,13 +161,20 @@ internal fun TaskWorkspace(
                 onIntent(SessionIntent.SetTaskOption(active.id, editingTask.instanceId, optionName, value))
             },
             onDismiss = { editingTaskInstanceId = null },
+            // 没勾选的不当起点：起点顺延到下一条已勾选的，用户点的和跑的就对不上了
+            canRunFromHere = state.canStart && !locked && editingTask.effectiveEnabled,
+            foregroundBlocked = state.runMode == RunMode.FOREGROUND,
+            onRunFromHere = {
+                editingTaskInstanceId = null
+                onIntent(SessionIntent.Start(startFromInstanceId = editingTask.instanceId))
+            },
         )
     }
 
     if (showConfigSheet) {
         ConfigurationSheet(
             state = state,
-            templates = (state.projectState as? ProjectState.Ready)?.definition?.templates.orEmpty(),
+            templates = state.templates,
             locked = locked,
             onSelect = { id ->
                 showConfigSheet = false
@@ -196,7 +202,7 @@ private fun TaskWorkspaceBody(
     active: ResolvedRunConfiguration?,
     locked: Boolean,
     reorderMode: Boolean,
-    runLog: () -> List<RunLogEntry>,
+    runLog: () -> RunLogSnapshot,
     onExportLogs: () -> Unit,
     onIntent: (SessionIntent) -> Unit,
     onRequestAddTasks: () -> Unit,
@@ -206,6 +212,8 @@ private fun TaskWorkspaceBody(
     when {
         logOpen -> RunLogPanel(
             entries = runLog,
+            // 锁定唯一来源就是 RunnerPhase.isBusy，正是「这一轮还没收尾」
+            running = locked,
             onExport = onExportLogs,
             onClear = { onIntent(SessionIntent.ClearRunLog) },
             modifier = modifier.fillMaxSize(),
