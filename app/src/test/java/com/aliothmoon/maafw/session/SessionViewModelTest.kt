@@ -610,7 +610,7 @@ class SessionViewModelTest {
     /** 两项都开着：逐个问，前面点过的跟着累积，全点完才开跑 */
     @Test
     fun `display hazards are confirmed one by one before starting`() = runTest(mainDispatcher) {
-        val hazards = DisplayHazards(smartResolution = true, eyeProtectionSource = "xiaomi:screen_paper_mode_enabled")
+        val hazards = DisplayHazards(smartResolution = true, adbInputRestricted = true)
         val runner = StubRunnerPort(
             scope = backgroundScope,
             scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),
@@ -623,16 +623,16 @@ class SessionViewModelTest {
         vm.onIntent(SessionIntent.Start())
         advanceUntilIdle()
         val first = effects.filterIsInstance<SessionEffect.ConfirmStart>().single()
-        assertTrue(first.prompt.isResource(R.string.precheck_smart_resolution_enabled))
-        assertEquals(setOf(DisplayHazardPrecheck.SMART_RESOLUTION), first.acknowledged)
+        assertTrue(first.prompt.isResource(R.string.precheck_adb_input_restricted))
+        assertEquals(setOf(DisplayHazardPrecheck.ADB_INPUT), first.acknowledged)
         assertEquals(RunnerPhase.Idle, runner.state.value.phase)
 
         vm.onIntent(SessionIntent.Start(acknowledged = first.acknowledged))
         advanceUntilIdle()
         val second = effects.filterIsInstance<SessionEffect.ConfirmStart>().last()
-        assertTrue(second.prompt.isResource(R.string.precheck_eye_protection_enabled))
+        assertTrue(second.prompt.isResource(R.string.precheck_smart_resolution_enabled))
         assertEquals(
-            setOf(DisplayHazardPrecheck.SMART_RESOLUTION, DisplayHazardPrecheck.EYE_PROTECTION),
+            setOf(DisplayHazardPrecheck.ADB_INPUT, DisplayHazardPrecheck.SMART_RESOLUTION),
             second.acknowledged,
         )
 
@@ -645,7 +645,7 @@ class SessionViewModelTest {
     /** 悬浮窗里弹不了框：提醒照跑，不问 */
     @Test
     fun `overlay start runs through display hazards without asking`() = runTest(mainDispatcher) {
-        val hazards = DisplayHazards(smartResolution = true, eyeProtectionSource = "xiaomi:screen_paper_mode_enabled")
+        val hazards = DisplayHazards(smartResolution = true, adbInputRestricted = true)
         val runner = StubRunnerPort(
             scope = backgroundScope,
             scenario = StubRunnerScenario(prepareDelayMillis = 60_000, taskDelayMillis = 60_000),

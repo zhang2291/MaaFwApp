@@ -20,6 +20,13 @@ data class GachaCategory(val id: String, val name: String)
 
 data class GachaBundle(val categories: List<String>, val records: List<GachaRecord>)
 
+data class GachaCollectionBatch(
+    val category: GachaCategory,
+    val id: String,
+    val startedAtMs: Long,
+    val count: Int,
+)
+
 data class GachaArchiveSnapshot(
     val categories: List<GachaCategory>,
     val records: List<GachaRecord>,
@@ -143,6 +150,62 @@ class GachaArchiveStore(dataRoot: File) {
         category
     }
 
+    fun deleteCollectionBatch(batch: GachaCollectionBatch, permanent: Boolean = false): String? = locked {
+        require(batch.id.matches(Regex("[0-9a-f]{32}")) && batch.startedAtMs > 0 && batch.count > 0)
+        val categoryId = batch.category.id
+        val categoryExists = catalogUnlocked().any { it.id == categoryId } ||
+            (categoryId == LEGACY_ID && !hiddenLegacy.exists())
+        check(categoryExists) { "池子类型不存在" }
+        val directory = archive(categoryId)
+        val backup = if (permanent) null else {
+            checked(File(root, "deleted-gacha/batch-$categoryId-${batch.id}-${UUID.randomUUID()}")).also {
+                check(!it.exists()) { "该批次已有备份，请刷新后确认档案状态" }
+            }
+        }
+        val backups = linkedMapOf<File, ByteArray?>()
+        val changes = linkedMapOf<File, ByteArray?>()
+        var removed = 0
+        directory.listFiles().orEmpty().filter { it.extension == "jsonl" }.forEach { file ->
+            checked(file)
+            require(file.isFile) { "档案不是普通文件" }
+            val original = file.readText(Charsets.UTF_8)
+            val removedLines = mutableListOf<String>()
+            val remaining = original.removePrefix("\uFEFF").splitToSequence('\n').filterIndexed { index, line ->
+                if (line.isBlank()) return@filterIndexed true
+                val record = runCatching { json.decodeFromString<GachaRecord>(line) }
+                    .getOrElse { error("档案 ${file.name} 第 ${index + 1} 行损坏，未修改原文件") }
+                if (record.collectionId != batch.id) return@filterIndexed true
+                check(record.collectionStartedAtMs == batch.startedAtMs) { "批次时间不一致，请刷新后重试" }
+                removedLines += line
+                false
+            }.joinToString("\n")
+            if (removedLines.isNotEmpty()) {
+                removed += removedLines.size
+                val bom = if (original.startsWith('\uFEFF')) "\uFEFF" else ""
+                if (backup != null) {
+                    backups[File(backup, file.name)] = removedLines.joinToString("\n", postfix = "\n").toByteArray()
+                }
+                val updated = if (remaining.isBlank()) "" else bom + remaining
+                changes[file] = updated.toByteArray()
+            }
+        }
+        check(removed == batch.count) { "批次记录已变化，请刷新后重试" }
+        // Invalidate reports that may contain removed records. Export uses the updated archive.
+        for (extension in listOf("xlsx", "md")) {
+            val report = checked(File(directory.path + ".$extension"))
+            if (report.exists()) {
+                require(report.isFile) { "档案报告不是普通文件" }
+                if (report.lastModified() < batch.startedAtMs) continue
+                if (backup != null) backups[File(backup, "records.$extension")] = report.readBytes()
+                changes[report] = null
+            }
+        }
+        // Keep the backup even if writing or rolling back the active archive fails.
+        transaction(backups)
+        transaction(changes)
+        backup?.absolutePath
+    }
+
     /** Backup deletion moves records out of the active tree; permanent deletion uses a rollback staging area. */
     fun deleteCategory(id: String, permanent: Boolean): String? = locked {
         val categories = catalogUnlocked()
@@ -220,7 +283,11 @@ class GachaArchiveStore(dataRoot: File) {
                 val previous = if (target.exists()) target.readText(Charsets.UTF_8) else ""
                 val text = buildString {
                     if (previous.isNotBlank()) append(previous.trimEnd()).append('\n')
-                    additions.forEach { append(json.encodeToString(it.copy(poolCategory = null, categoryId = null))).append('\n') }
+                    additions.forEach {
+                        append(json.encodeToString(it.copy(
+                            poolCategory = null, categoryId = null, collectionId = null, collectionStartedAtMs = null,
+                        ))).append('\n')
+                    }
                 }
                 changes[target] = text.toByteArray(Charsets.UTF_8)
                 count += additions.size

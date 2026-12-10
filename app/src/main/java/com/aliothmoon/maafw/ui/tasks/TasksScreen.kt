@@ -309,33 +309,30 @@ private fun TasksContent(
                         }
                     }
 
-                    // 实时预览区：任务页默认常开，切到抽卡/仓库且空闲时让出竖屏空间
-                    if (currentTab == "tasks" || isPreviewRunning) {
-                        if (showFullPreview) {
-                            LivePreview(
-                                resolution = state.previewResolution,
-                                running = isPreviewRunning,
-                                watchdogState = state.watchdogState,
-                                content = previewContent.takeUnless { pipActive },
-                                onEnterFullscreen = onEnterFullscreen,
-                                onCollapse = if (!isPreviewRunning) {
-                                    { previewManuallyExpanded = false }
-                                } else {
-                                    null
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(176.dp),
-                                onBoundsChanged = { if (!pipActive) previewBounds.value = it },
-                            )
-                        } else {
-                            IdlePreviewCapsule(
-                                serviceStatus = state.serviceStatus,
-                                enabledTaskCount = enabledTaskCount,
-                                totalTaskCount = activeTasks.size,
-                                onExpand = { previewManuallyExpanded = true },
-                            )
-                        }
+                    if (showFullPreview) {
+                        LivePreview(
+                            resolution = state.previewResolution,
+                            running = isPreviewRunning,
+                            watchdogState = state.watchdogState,
+                            content = previewContent.takeUnless { pipActive },
+                            onEnterFullscreen = onEnterFullscreen,
+                            onCollapse = if (!isPreviewRunning) {
+                                { previewManuallyExpanded = false }
+                            } else {
+                                null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(176.dp),
+                            onBoundsChanged = { if (!pipActive) previewBounds.value = it },
+                        )
+                    } else {
+                        IdlePreviewCapsule(
+                            serviceStatus = state.serviceStatus,
+                            enabledTaskCount = enabledTaskCount,
+                            totalTaskCount = activeTasks.size,
+                            onExpand = { previewManuallyExpanded = true },
+                        )
                     }
 
                     when (currentTab) {

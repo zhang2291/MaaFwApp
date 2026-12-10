@@ -1,12 +1,16 @@
 package com.aliothmoon.maafw.gacha
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+
+private val recordTimeSeparator = Regex("""^(\d{4}-\d{2}-\d{2})[.\s_T]?(\d{2}:)""")
 
 @Serializable
 data class GachaRecord(
@@ -17,8 +21,11 @@ data class GachaRecord(
     val cells: List<String>,
     val poolCategory: String? = null,
     val categoryId: String? = null,
+    @SerialName("collection_id") val collectionId: String? = null,
+    @SerialName("collection_started_at_ms") val collectionStartedAtMs: Long? = null,
 ) {
-    val time: String get() = cells.firstOrNull().orEmpty().replace(Regex("""^(\d{4}-\d{2}-\d{2})[.\s_T]?(\d{2}:)"""), "$1 $2")
+    @Transient
+    val time: String = cells.firstOrNull().orEmpty().replace(recordTimeSeparator, "$1 $2")
     val pool: String get() = cells.getOrNull(1).orEmpty()
     val name: String get() {
         val raw = cells.lastOrNull().orEmpty().trim().replace(Regex("""^[·\s\-_]+|[·\s\-_]+$"""), "")

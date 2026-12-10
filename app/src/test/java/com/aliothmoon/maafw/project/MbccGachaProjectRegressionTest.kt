@@ -67,7 +67,12 @@ class MbccGachaProjectRegressionTest {
             assertTrue("Collection must compile: $result", result is RunPlanResult.Success)
             val task = (result as RunPlanResult.Success).plan.tasks.single()
             assertEquals("抽卡记录", task.taskName)
-            val actual = custom(task.pipelineOverrides.last())
+            val collectionPatch = task.pipelineOverrides.last()
+            val archiveGuard = collectionPatch.getValue("抽卡记录_核对档案").jsonObject
+                .getValue("action").jsonObject.getValue("param").jsonObject
+                .getValue("custom_action_param").jsonObject
+            assertEquals(JsonPrimitive("record/gacha/account_test"), archiveGuard["archive"])
+            val actual = custom(collectionPatch)
             assertEquals(JsonPrimitive(incremental), actual["stop_on_known"])
             assertEquals(JsonPrimitive("record/gacha/account_test"), actual["archive"])
             assertEquals(original - setOf("archive", "stop_on_known"), actual - setOf("archive", "stop_on_known"))

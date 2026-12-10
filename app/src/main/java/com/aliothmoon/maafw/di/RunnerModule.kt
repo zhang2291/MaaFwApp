@@ -160,7 +160,7 @@ val runnerModule = module {
         }
     }
 
-    single<DisplayHazardProbe> { SystemDisplayHazardProbe(androidContext(), get()) }
+    single<DisplayHazardProbe> { SystemDisplayHazardProbe(get()) }
 
     single {
         val keyguardLocked = {

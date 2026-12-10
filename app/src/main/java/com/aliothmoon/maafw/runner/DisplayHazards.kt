@@ -1,13 +1,10 @@
 package com.aliothmoon.maafw.runner
 
-import android.content.Context
 import com.aliothmoon.maafw.MaaDispatchers
 import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.domain.RunMode
-import com.aliothmoon.maafw.i18n.uiTextFormatted
 import com.aliothmoon.maafw.i18n.uiTextOf
 import com.aliothmoon.maafw.privileged.PrivilegedServicePort
-import com.aliothmoon.maafw.util.EyeProtectionDetector
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 
@@ -15,8 +12,6 @@ import timber.log.Timber
 data class DisplayHazards(
     /** 荣耀「智能分辨率」：降了应用的渲染分辨率，后台虚拟屏上识别会出错 */
     val smartResolution: Boolean = false,
-    /** 护眼 / 夜光模式命中的设置项；null = 没开。偏色会影响图像识别 */
-    val eyeProtectionSource: String? = null,
     /**
      * 小米没开「USB 调试（安全设置）」：shell 身份的触控注入被系统拦下，
      * 注入照样报成功，表现为「任务点了没反应」
@@ -35,14 +30,12 @@ fun interface DisplayHazardProbe {
 }
 
 /**
- * 护眼与 adbinput 在 app 里读，智能分辨率问特权进程：前两者 app 读得到；
- * 后者对齐 MaaMeow 走 shell 身份读
+ * adbinput 在 app 里读，智能分辨率对齐 MaaMeow 走特权进程读取
  *
  * 只用已有连接，不发起绑定：检查必须零副作用（见 [RunPrecheck]）。没连上就当没开——
  * 手动开跑时特权进程基本都连着，真没连上 Runner 自己会报
  */
 class SystemDisplayHazardProbe(
-    private val context: Context,
     private val servicePort: PrivilegedServicePort,
 ) : DisplayHazardProbe {
 
@@ -56,16 +49,15 @@ class SystemDisplayHazardProbe(
         }
         val compatTier = runCatching { (service?.virtualDisplayFlagTier ?: 0) > 0 }.getOrDefault(false)
         DisplayHazards(
-            smartResolution,
-            EyeProtectionDetector.detect(context),
-            XiaomiAdbInput.isRestricted(),
-            compatTier,
+            smartResolution = smartResolution,
+            adbInputRestricted = XiaomiAdbInput.isRestricted(),
+            virtualDisplayCompat = compatTier,
         )
     }
 }
 
 /**
- * 开跑前问一句：先 adbinput（点了没反应最难查）、再智能分辨率（只坑后台模式）、再护眼
+ * 开跑前问一句：先 adbinput（点了没反应最难查）、再智能分辨率（只影响后台模式）
  *
  * 都是提醒：定时与悬浮窗没人能点头，照常开跑，由 [DisplayHazardNoticeHook] 记进运行日志
  */
@@ -76,8 +68,7 @@ class DisplayHazardPrecheck(private val probe: DisplayHazardProbe) : RunPrecheck
     override suspend fun evaluate(ctx: RunContext): Verdict {
         val askAdbInput = ADB_INPUT !in ctx.acknowledged
         val askSmartResolution = ctx.runMode == RunMode.BACKGROUND && SMART_RESOLUTION !in ctx.acknowledged
-        val askEyeProtection = EYE_PROTECTION !in ctx.acknowledged
-        if (!askAdbInput && !askSmartResolution && !askEyeProtection) return Verdict.Pass
+        if (!askAdbInput && !askSmartResolution) return Verdict.Pass
 
         val hazards = probe.read()
         return when {
@@ -93,11 +84,6 @@ class DisplayHazardPrecheck(private val probe: DisplayHazardProbe) : RunPrecheck
                 advisory = true,
             )
 
-            askEyeProtection && hazards.eyeProtectionSource != null -> Verdict.NeedsConfirmation(
-                EYE_PROTECTION,
-                uiTextOf(R.string.precheck_eye_protection_enabled),
-                advisory = true,
-            )
 
             else -> Verdict.Pass
         }
@@ -107,7 +93,6 @@ class DisplayHazardPrecheck(private val probe: DisplayHazardProbe) : RunPrecheck
         const val ID = "display-hazard"
         val ADB_INPUT = ConfirmToken("adb-input")
         val SMART_RESOLUTION = ConfirmToken("smart-resolution")
-        val EYE_PROTECTION = ConfirmToken("eye-protection")
     }
 }
 
@@ -133,7 +118,7 @@ class DisplayHazardNoticeHook(
         val hazards = probe.read()
         val smartResolution = hazards.smartResolution && ctx.runMode == RunMode.BACKGROUND
         val compatDisplay = hazards.virtualDisplayCompat && ctx.runMode == RunMode.BACKGROUND
-        if (!hazards.adbInputRestricted && !smartResolution && hazards.eyeProtectionSource == null && !compatDisplay) {
+        if (!hazards.adbInputRestricted && !smartResolution && !compatDisplay) {
             return EngageResult.Skipped()
         }
 
@@ -145,12 +130,6 @@ class DisplayHazardNoticeHook(
         }
         if (smartResolution) {
             journal.warn(ctx.executionId, uiTextOf(R.string.run_log_smart_resolution_enabled))
-        }
-        hazards.eyeProtectionSource?.let { source ->
-            journal.warn(
-                ctx.executionId,
-                uiTextOf(R.string.run_log_eye_protection_enabled, uiTextFormatted(source)),
-            )
         }
         // 记了就算挂上，触发日志里能看出这轮报过
         return EngageResult.Engaged(Release { })

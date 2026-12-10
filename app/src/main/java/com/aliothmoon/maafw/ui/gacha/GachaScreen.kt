@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.*
@@ -32,17 +33,21 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.aliothmoon.maafw.R
 import com.aliothmoon.maafw.constant.AppFiles
 import com.aliothmoon.maafw.constant.AppPaths
 import com.aliothmoon.maafw.gacha.GachaArchiveSnapshot
 import com.aliothmoon.maafw.gacha.GachaArchiveStore
 import com.aliothmoon.maafw.gacha.GachaBundle
 import com.aliothmoon.maafw.gacha.GachaCategory
+import com.aliothmoon.maafw.gacha.GachaCollectionBatch
 import com.aliothmoon.maafw.gacha.GachaExchange
 import com.aliothmoon.maafw.gacha.GachaProgress
 import com.aliothmoon.maafw.gacha.GachaRecord
@@ -62,7 +67,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 import java.util.Locale
+
+private fun GachaCollectionBatch.displayTime(): String =
+    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM).format(Date(startedAtMs))
+
+private data class GachaOverview(
+    val totals: GachaTotals,
+    val pools: List<String>,
+    val pityCount: Int,
+    val hits: List<GachaHit>,
+    val upStats: GachaUpStats,
+)
 
 private val SinnerAvatarCache = object : android.util.LruCache<String, ImageBitmap>(2 * 1024 * 1024) {
     override fun sizeOf(key: String, value: ImageBitmap): Int = maxOf(1, value.width * value.height * 4)
@@ -146,6 +164,10 @@ fun GachaScreen(
     var addError by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<GachaCategory?>(null) }
     var deleteError by remember { mutableStateOf("") }
+    var showBatches by remember { mutableStateOf(false) }
+    var openBatch by remember { mutableStateOf<GachaCollectionBatch?>(null) }
+    var confirmPermanentBatchDelete by remember { mutableStateOf(false) }
+    var batchError by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf("") }
     var collectStartMs by rememberSaveable { mutableStateOf(0L) }
     var liveProgress by remember { mutableStateOf<GachaProgress?>(null) }
@@ -167,21 +189,47 @@ fun GachaScreen(
         groupedRecords.mapValues { (_, list) -> GachaStatistics.gameType(list) }
     }
     val selectedRecords = if (isAll) snapshot.records else groupedRecords[selectedId].orEmpty()
-    val pools = remember(selectedRecords) { GachaStatistics.pools(selectedRecords) }
-    val totals = remember(selectedRecords) { GachaStatistics.totals(selectedRecords) }
-    val pityCount = remember(selectedRecords, isAll) { if (isAll) 0 else GachaStatistics.pity(selectedRecords) }
-    val hits = remember(selectedRecords, isAll, pool, bannerCatalog) {
-        val resolver: (GachaRecord) -> UpStatus? = { rec -> bannerCatalog.classify(rec.pool, rec.type, rec.name) }
-        val raw = if (isAll) {
-            GachaStatistics.hitsAcrossCategories(selectedRecords, resolver)
-        } else {
-            GachaStatistics.hits(selectedRecords, resolver)
-        }
-        raw.filter { pool.isEmpty() || it.record.pool == pool }
+    val collectionBatches = remember(showBatches, openBatch, category, selectedRecords) {
+        if (!showBatches || openBatch != null || category == null) emptyList() else selectedRecords
+            .filter { it.collectionId != null && it.collectionStartedAtMs != null }
+            .groupBy { it.collectionId to it.collectionStartedAtMs }
+            .map { (key, records) -> GachaCollectionBatch(category, key.first!!, key.second!!, records.size) }
+            .sortedByDescending { it.startedAtMs }
     }
-    val upStats = remember(hits) { GachaStatistics.upStats(hits) }
-    val filtered = remember(selectedRecords, pool, rarity, query) {
-        selectedRecords.filter {
+    val batchRecords = remember(openBatch, groupedRecords) {
+        val batch = openBatch
+        if (batch == null) emptyList() else groupedRecords[batch.category.id].orEmpty()
+            .filter { it.collectionId == batch.id && it.collectionStartedAtMs == batch.startedAtMs }
+            .sortedWith(GachaStatistics.newestFirst)
+    }
+    val selectedPool = pool
+    val currentBanners = bannerCatalog
+    val overviewState = remember(selectedRecords, isAll, selectedPool, currentBanners) {
+        mutableStateOf<GachaOverview?>(null)
+    }
+    LaunchedEffect(overviewState) {
+        overviewState.value = withContext(Dispatchers.Default) {
+            val resolver: (GachaRecord) -> UpStatus? = { currentBanners.classify(it.pool, it.type, it.name) }
+            val allHits = if (isAll) GachaStatistics.hitsAcrossCategories(selectedRecords, resolver)
+                else GachaStatistics.hits(selectedRecords, resolver)
+            val hits = allHits.filter { selectedPool.isEmpty() || it.record.pool == selectedPool }
+            GachaOverview(
+                totals = GachaStatistics.totals(selectedRecords),
+                pools = GachaStatistics.pools(selectedRecords),
+                pityCount = if (isAll) 0 else GachaStatistics.pity(selectedRecords),
+                hits = hits,
+                upStats = GachaStatistics.upStats(hits),
+            )
+        }
+    }
+    val overview = overviewState.value
+    val pools = overview?.pools.orEmpty()
+    val totals = overview?.totals ?: GachaTotals(0, 0)
+    val pityCount = overview?.pityCount ?: 0
+    val hits = overview?.hits.orEmpty()
+    val upStats = overview?.upStats ?: GachaUpStats(0, 0)
+    val filtered = remember(details, selectedRecords, pool, rarity, query) {
+        if (!details) emptyList() else selectedRecords.filter {
             (pool.isEmpty() || it.pool == pool) && (rarity == "全部" || it.rarity == rarity) &&
                 (query.isBlank() || it.name.contains(query, true) || it.pool.contains(query, true))
         }.sortedWith(GachaStatistics.newestFirst)
@@ -299,6 +347,7 @@ fun GachaScreen(
         val useDark = pendingReportDark
         pendingReportDark = null
         if (uri != null && useDark != null) action {
+            checkNotNull(overview) { "统计仍在计算，请稍后重试" }
             val titleText = category?.name ?: if (isAll) "全部记录" else "抽卡记录"
             val ordered = selectedRecords.sortedWith(GachaStatistics.newestFirst)
             val oldest = ordered.lastOrNull()?.time?.take(10).orEmpty()
@@ -329,7 +378,7 @@ fun GachaScreen(
         }
     }
 
-    if (showReportDialog) {
+    if (showReportDialog && overview != null) {
         val titleText = category?.name ?: if (isAll) "全部记录" else "抽卡记录"
         val ordered = remember(selectedRecords) { selectedRecords.sortedWith(GachaStatistics.newestFirst) }
         val oldest = ordered.lastOrNull()?.time?.take(10).orEmpty()
@@ -440,6 +489,176 @@ fun GachaScreen(
         )
     }
 
+    if (showBatches) {
+        val batch = openBatch
+        val sizeMatches = batch != null && batchRecords.size == batch.count
+        val canRemove = sizeMatches && !busy && !running
+        val backupSuccess = stringResource(R.string.gacha_collection_batch_deleted, batch?.count ?: 0)
+        val permanentSuccess = stringResource(R.string.gacha_collection_batch_deleted_permanently, batch?.count ?: 0)
+
+        fun removeBatch(target: GachaCollectionBatch, permanent: Boolean) = action(onError = { batchError = it }) {
+            check(!currentRunning) { "请先停止任务" }
+            withContext(Dispatchers.IO) { store.deleteCollectionBatch(target, permanent) }
+            showBatches = false
+            openBatch = null
+            confirmPermanentBatchDelete = false
+            loadRecords()
+            message = if (permanent) permanentSuccess else backupSuccess
+            messageIsError = false
+        }
+
+        if (confirmPermanentBatchDelete && batch != null) {
+            AlertDialog(
+                onDismissRequest = { if (!busy) confirmPermanentBatchDelete = false },
+                title = { Text(stringResource(R.string.gacha_collection_batch_permanent_title)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(MaaDesignTokens.Spacing.sm)) {
+                        Text(stringResource(R.string.gacha_collection_batch_permanent_confirm, batch.category.name, batch.displayTime(), batch.count))
+                        if (batchError.isNotEmpty()) Text(batchError, color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = canRemove, onClick = { removeBatch(batch, permanent = true) }) {
+                        Text(stringResource(R.string.gacha_collection_batch_delete_permanently), color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(enabled = !busy, onClick = { confirmPermanentBatchDelete = false }) {
+                        Text(stringResource(R.string.dialog_cancel))
+                    }
+                },
+            )
+        } else {
+            Dialog(
+                onDismissRequest = {
+                    if (!busy) {
+                        if (openBatch == null) showBatches = false else openBatch = null
+                    }
+                },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Surface(
+                    modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(0.92f).heightIn(max = 580.dp),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = maaCardBorder(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    stringResource(if (batch == null) R.string.gacha_collection_batches else R.string.gacha_collection_batch_details),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    batch?.category?.name ?: category?.name.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(enabled = !busy, onClick = { showBatches = false; openBatch = null }) {
+                                Icon(MaaIcons.Close, stringResource(R.string.common_close))
+                            }
+                        }
+                        if (batch == null) {
+                            if (collectionBatches.isEmpty()) {
+                                Text(
+                                    stringResource(R.string.gacha_collection_batches_empty),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(collectionBatches, key = { "${it.id}:${it.startedAtMs}" }) { entry ->
+                                        Surface(
+                                            onClick = { openBatch = entry; batchError = "" },
+                                            shape = MaterialTheme.shapes.medium,
+                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                    Text(entry.displayTime(), style = MaterialTheme.typography.titleSmall)
+                                                    Text(
+                                                        stringResource(R.string.gacha_collection_batch_count, entry.count),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                stringResource(R.string.gacha_collection_batch_item, batch.displayTime(), batch.count),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (!sizeMatches) {
+                                Text(stringResource(R.string.gacha_collection_batch_changed), color = MaterialTheme.colorScheme.error)
+                            }
+                            LazyColumn(
+                                modifier = Modifier.weight(1f, fill = false),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                items(batchRecords) { record ->
+                                    ListItem(
+                                        headlineContent = { Text(record.name) },
+                                        supportingContent = {
+                                            Column {
+                                                Text(record.pool)
+                                                Text(record.time, style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        },
+                                        trailingContent = {
+                                            RarityBadge(
+                                                record.rarity?.takeIf { it.isNotBlank() }
+                                                    ?: stringResource(R.string.gacha_collection_batch_unknown_rarity),
+                                                colors,
+                                            )
+                                        },
+                                        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                        modifier = Modifier.clip(MaterialTheme.shapes.medium),
+                                    )
+                                }
+                            }
+                            if (batchError.isNotEmpty()) Text(batchError, color = MaterialTheme.colorScheme.error)
+                            HorizontalDivider()
+                            MaaButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = canRemove,
+                                onClick = { removeBatch(batch, permanent = false) },
+                            ) { Text(stringResource(R.string.gacha_collection_batch_delete_backup)) }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                TextButton(enabled = !busy, onClick = { openBatch = null }) {
+                                    Text(stringResource(R.string.common_back))
+                                }
+                                TextButton(enabled = canRemove, onClick = {
+                                    batchError = ""
+                                    confirmPermanentBatchDelete = true
+                                }) {
+                                    Text(stringResource(R.string.gacha_collection_batch_delete_permanently), color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pending?.let { bundle ->
         AlertDialog(
             onDismissRequest = { if (!busy) pending = null },
@@ -511,6 +730,11 @@ fun GachaScreen(
                             text = { Text("添加类型") },
                             enabled = !busy && !running,
                             onClick = { more = false; newName = ""; addError = ""; showAdd = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.gacha_collection_batches)) },
+                            enabled = !busy && !running && category != null,
+                            onClick = { more = false; showBatches = true },
                         )
                         DropdownMenuItem(
                             text = { Text("删除当前类型") },
@@ -683,7 +907,7 @@ fun GachaScreen(
                 }
 
                 // 4. 核心统计 Bento 卡片（出狂率 + 65 软保底刻度）
-                item {
+                if (overview != null) item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
@@ -816,7 +1040,11 @@ fun GachaScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (details) "全部明细 · ${filtered.size}" else "狂级出货 · ${hits.size}",
+                            when {
+                                details -> "全部明细 · ${filtered.size}"
+                                overview == null -> stringResource(R.string.common_loading)
+                                else -> "狂级出货 · ${hits.size}"
+                            },
                             style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Bold,
                         )
@@ -830,7 +1058,9 @@ fun GachaScreen(
                     }
                 }
 
-                if (!details) {
+                if (!details && overview == null) {
+                    item { LinearProgressIndicator(Modifier.fillMaxWidth().clip(CircleShape)) }
+                } else if (!details) {
                     if (hits.isEmpty()) {
                         item {
                             Box(Modifier.fillMaxWidth().padding(vertical = MaaDesignTokens.Spacing.lg), contentAlignment = Alignment.Center) {

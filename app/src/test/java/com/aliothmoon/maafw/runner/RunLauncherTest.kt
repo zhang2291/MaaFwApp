@@ -284,7 +284,7 @@ class RunLauncherTest {
         assertTrue(launcher.launch(RunTrigger.Overlay) is RunLaunchResult.Blocked)
     }
 
-    /** 提醒类没人可问时照跑：拦下的话定时任务会因为一个护眼开关整轮不跑 */
+    /** 提醒类没人可问时照跑：拦下的话定时任务会因为一个系统设置整轮不跑 */
     @Test
     fun `advisory confirmation passes when nobody can answer`() = runTest(testDispatcher) {
         val token = ConfirmToken("demo")

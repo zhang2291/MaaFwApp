@@ -47,6 +47,62 @@ class GachaArchiveStoreTest {
         assertFalse(catalog.any { it.id == "legacy" })
     }
 
+    @Test fun batchDeletionPreservesIdenticalOlderPullsAndBacksUpOnlySelectedRows() = temporary { root, store ->
+        val batchId = "1".repeat(32)
+        val oldPull = record(index = 1)
+        val newPull = oldPull.copy(index = 2, collectionId = batchId, collectionStartedAtMs = 1000L)
+        val first = collected(root, "default-0", listOf(oldPull, newPull))
+        val second = collected(root, "default-0", listOf(newPull.copy(index = 3)), "常驻.jsonl")
+        val otherCategory = collected(root, "default-1", listOf(newPull))
+        val otherBytes = otherCategory.readBytes()
+        val report = File(first.parentFile!!.path + ".md").also { it.writeText("old report") }
+        val category = store.snapshot().categories.first { it.id == "default-0" }
+        val batch = GachaCollectionBatch(category, batchId, 1000L, 2)
+        val originalBytes = first.readBytes()
+        assertThrows(IllegalStateException::class.java) { store.deleteCollectionBatch(batch.copy(count = 1)) }
+        assertArrayEquals(originalBytes, first.readBytes())
+        assertTrue(report.exists())
+
+        val backup = File(checkNotNull(store.deleteCollectionBatch(batch)))
+
+        assertEquals(oldPull.copy(poolCategory = null), Json.decodeFromString<GachaRecord>(first.readText().trim()))
+        assertEquals(newPull.copy(poolCategory = null), Json.decodeFromString<GachaRecord>(File(backup, first.name).readText().trim()))
+        assertEquals(3, Json.decodeFromString<GachaRecord>(File(backup, second.name).readText().trim()).index)
+        assertTrue(second.readText().isBlank())
+        assertArrayEquals(otherBytes, otherCategory.readBytes())
+        assertFalse(report.exists())
+        assertEquals("old report", File(backup, "records.md").readText())
+        assertThrows(IllegalStateException::class.java) { store.deleteCollectionBatch(batch) }
+    }
+
+    @Test fun permanentBatchDeletionValidatesCountAndLeavesNoBackup() = temporary { root, store ->
+        val batchId = "2".repeat(32)
+        val old = record(index = 1)
+        val file = collected(root, "default-0", listOf(old, old.copy(
+            index = 2, collectionId = batchId, collectionStartedAtMs = 1000L,
+        )))
+        val report = File(file.parentFile!!.path + ".md").also { it.writeText("old report") }
+        val earlierReport = File(file.parentFile!!.path + ".xlsx").also {
+            it.writeText("report from before the batch")
+            assertTrue(it.setLastModified(500L))
+        }
+        val category = store.snapshot().categories.first { it.id == "default-0" }
+        val batch = GachaCollectionBatch(category, batchId, 1000L, 1)
+        val before = file.readBytes()
+        assertThrows(IllegalStateException::class.java) {
+            store.deleteCollectionBatch(batch.copy(count = 2), permanent = true)
+        }
+        assertArrayEquals(before, file.readBytes())
+        assertTrue(report.isFile)
+
+        assertNull(store.deleteCollectionBatch(batch, permanent = true))
+
+        assertEquals(listOf(old.index), store.snapshot().records.map { it.index })
+        assertFalse(report.exists())
+        assertEquals("report from before the batch", earlierReport.readText())
+        assertFalse(File(root, "deleted-gacha").exists())
+    }
+
     @Test fun allCategoryMergeIsIsolatedIdempotentAndPreservesEmptyTypes() = temporary { _, store ->
         val same = record()
         val incoming = GachaBundle(listOf("新角色", "限定", "自定义空类型"), listOf(same, same, same.copy(poolCategory = "限定")))
