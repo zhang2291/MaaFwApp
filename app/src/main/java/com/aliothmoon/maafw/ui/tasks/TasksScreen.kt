@@ -273,6 +273,7 @@ private fun TasksContent(
                                 "tasks" to stringResource(R.string.tasks_tab_tasks),
                                 "gacha" to stringResource(R.string.tasks_tab_gacha),
                                 "inventory" to stringResource(R.string.tasks_tab_inventory),
+                                "exchange" to stringResource(R.string.tasks_tab_exchange),
                             ),
                             selected = currentTab,
                             onSelect = { tab ->
@@ -281,8 +282,10 @@ private fun TasksContent(
                             },
                         )
 
-                        if (currentTab == "tasks") {
+                    }
+                    if (currentTab == "tasks") {
                             Row(
+                                modifier = Modifier.align(Alignment.End),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -307,7 +310,6 @@ private fun TasksContent(
                                 )
                             }
                         }
-                    }
 
                     if (showFullPreview) {
                         LivePreview(
@@ -336,6 +338,7 @@ private fun TasksContent(
                     }
 
                     when (currentTab) {
+                        "exchange" -> ExchangeToolScreen(state, onIntent, Modifier.weight(1f).fillMaxWidth())
                         "inventory" -> Box(
                             modifier = Modifier
                                 .weight(1f)

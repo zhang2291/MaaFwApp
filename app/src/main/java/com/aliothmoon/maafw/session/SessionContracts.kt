@@ -333,6 +333,7 @@ sealed interface SessionIntent {
         val surface: TaskSurface = TaskSurface.InApp,
         val acknowledged: Set<ConfirmToken> = emptySet(),
         val startFromInstanceId: String? = null,
+        val exchange: Map<String, OptionValue>? = null,
     ) : SessionIntent
     data object Stop : SessionIntent
     data class StartGachaCollection(val categoryId: String, val stopOnKnown: Boolean) : SessionIntent
@@ -404,6 +405,7 @@ sealed interface SessionEffect {
         val acknowledged: Set<ConfirmToken>,
         /** 点头后原样带回 [SessionIntent.Start]，否则从此处运行的那一轮重发成整份 */
         val startFromInstanceId: String? = null,
+        val exchange: Map<String, OptionValue>? = null,
     ) : SessionEffect
 
     /** 手动发起被受理：从 [surface] 那一侧切到日志，人就在跟前；定时触发不切 */

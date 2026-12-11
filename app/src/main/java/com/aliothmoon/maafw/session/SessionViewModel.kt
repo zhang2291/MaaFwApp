@@ -963,7 +963,7 @@ class SessionViewModel(
      */
     private fun launchStart(intent: SessionIntent.Start) {
         if (startJob?.isActive == true) return
-        startJob = viewModelScope.launch { start(intent.surface, intent.acknowledged, intent.startFromInstanceId) }
+        startJob = viewModelScope.launch { start(intent.surface, intent.acknowledged, intent.startFromInstanceId, exchange = intent.exchange) }
     }
 
     /**
@@ -1036,6 +1036,7 @@ class SessionViewModel(
         gacha: com.aliothmoon.maafw.runner.GachaCollectionRequest? = null,
         foregroundGachaConfirmed: Boolean = false,
         inventory: Boolean = false,
+        exchange: Map<String, OptionValue>? = null,
     ) {
         if (surface == TaskSurface.InApp && appSettings.runMode.value == RunMode.FOREGROUND && !((gacha != null || inventory) && foregroundGachaConfirmed)) {
             emitEffect(SessionEffect.ShowMessage(uiTextOf(R.string.runner_foreground_blocked)))
@@ -1053,6 +1054,7 @@ class SessionViewModel(
                 startFromInstanceId = startFromInstanceId,
                 gacha = gacha,
                 inventory = inventory,
+                exchange = exchange,
             )
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -1063,7 +1065,7 @@ class SessionViewModel(
         }
         when (val result = launchResult) {
             RunLaunchResult.Started -> {
-                if (gacha == null && !inventory) {
+                if (gacha == null && !inventory && exchange == null) {
                     emitEffect(SessionEffect.ShowRunLog(surface))
                 }
                 viewModelScope.launch {
@@ -1107,7 +1109,7 @@ class SessionViewModel(
                 emitEffect(SessionEffect.ShowMessage(result.reason))
 
             is RunLaunchResult.NeedsConfirmation ->
-                emitEffect(SessionEffect.ConfirmStart(result.prompt, acknowledged + result.token, startFromInstanceId))
+                emitEffect(SessionEffect.ConfirmStart(result.prompt, acknowledged + result.token, startFromInstanceId, exchange))
         }
     }
 
@@ -1141,6 +1143,6 @@ class SessionViewModel(
         val CLOSE_TARGET_TIMEOUT = 5.seconds
         const val MANUAL_SCREENSHOT_KEEP = 20
         val SCREENSHOT_STAMP = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
-        val HIDDEN_TOOL_TASKS = setOf("抽卡记录", "仓库识别")
+        val HIDDEN_TOOL_TASKS = setOf("抽卡记录", "仓库识别", com.aliothmoon.maafw.runner.ExchangeRun.TASK)
     }
 }

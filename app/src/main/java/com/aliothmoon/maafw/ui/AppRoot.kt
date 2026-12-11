@@ -907,6 +907,7 @@ fun AppRoot(
                         SessionIntent.Start(
                             acknowledged = confirm.acknowledged,
                             startFromInstanceId = confirm.startFromInstanceId,
+                            exchange = confirm.exchange,
                         ),
                     )
                 },

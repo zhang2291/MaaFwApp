@@ -1144,4 +1144,5 @@
     <string name="gacha_collection_batch_delete_permanently">永久删除（不备份）</string>
     <string name="gacha_collection_batch_deleted">已删除所选批次的 %1$d 条记录并保存备份</string>
     <string name="gacha_collection_batch_deleted_permanently">已永久删除所选批次的 %1$d 条记录</string>
+    <string name="tasks_tab_exchange">秘盟兑换</string>
 </resources>

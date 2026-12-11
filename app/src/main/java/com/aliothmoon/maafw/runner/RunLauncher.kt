@@ -205,6 +205,7 @@ class RunLauncher(
         startFromInstanceId: String? = null,
         gacha: GachaCollectionRequest? = null,
         inventory: Boolean = false,
+        exchange: Map<String, com.aliothmoon.maafw.domain.OptionValue>? = null,
     ): RunLaunchResult {
         waiting.incrementAndGet()
         val result = try {
@@ -220,6 +221,7 @@ class RunLauncher(
                 startFromInstanceId,
                 gacha,
                 inventory,
+                exchange,
             )
         } finally {
             waiting.decrementAndGet()
@@ -239,6 +241,7 @@ class RunLauncher(
         startFromInstanceId: String?,
         gacha: GachaCollectionRequest?,
         inventory: Boolean,
+        exchange: Map<String, com.aliothmoon.maafw.domain.OptionValue>?,
     ): RunLaunchResult {
         if (whenBusy is WhenBusy.Queue) {
             var held = false
@@ -280,12 +283,17 @@ class RunLauncher(
                 configurations = config.configurations.map { configuration ->
                     configuration.copy(
                         tasks = configuration.tasks.filterNot {
-                            it.taskName in setOf(GachaRunPlanBuilder.TASK_NAME, InventoryRunPlanBuilder.TASK_NAME)
+                            it.taskName in setOf(GachaRunPlanBuilder.TASK_NAME, InventoryRunPlanBuilder.TASK_NAME, ExchangeRun.TASK)
                         },
                     )
                 },
             )
-            val built = if (inventory) {
+            val built = if (exchange != null) {
+                RunPlanBuilder.build(
+                    project.definition, ExchangeRun.configuration(config, exchange),
+                    clientVersion = BuildConfig.VERSION_NAME, clientLanguage = AppLocales.currentProjectTag(),
+                )
+            } else if (inventory) {
                 InventoryRunPlanBuilder.build(
                     project.definition,
                     config,
